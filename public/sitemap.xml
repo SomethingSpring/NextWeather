@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Placeholder: replace the host once the domain is decided. -->
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://nextweather.example.com/</loc></url>
+  <url><loc>https://nextweather.example.com/privacy</loc></url>
+  <url><loc>https://nextweather.example.com/terms</loc></url>
+</urlset>
