@@ -1,7 +1,8 @@
 # NextWeather - Cloudflare Worker (static assets + SPA fallback).
-# Name/domain are placeholders until Caleb decides; do not deploy yet.
+# Deployed to Lakewood Lodge account workers.dev (Caleb, 2026-12-22); custom domain TBD.
 name = "nextweather"
 compatibility_date = "2025-01-01"
+account_id = "0ff991102847f9319e6269bf62374211"
 
 [assets]
 directory = "./dist"
