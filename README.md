@@ -5,18 +5,22 @@ forecasts, animated radar, NWS alerts, and air quality. No accounts, no
 tracking cookies. Built like the approved v1 mockup (`mockup.html`);
 feature plan in `PLAN.md`.
 
-Repo: `SomethingSpring/WeatherCenter` (private). Worker name:
-`nextweather`. Domain not decided yet; sitemap/OG URLs are placeholders
-until then.
+Repo: `SomethingSpring/WeatherCenter` (private). Live at
+https://nextweather.lakewoodlodge.workers.dev (Lakewood Lodge Cloudflare
+account, Workers Builds push-to-deploy from `main`). Custom domain not
+decided yet; sitemap/OG URLs are placeholders until then.
 
 ## Stack
 
 - Vite + React + TypeScript + Tailwind CSS v4
-- shadcn-style components, hand-rolled primitives in
-  `src/components/ui/primitives.tsx` (no shadcn CLI; same visual language,
-  less build weight)
-- Inline SVG icons only (`src/components/icons.tsx`), no CDN icon packs
-- Leaflet (npm) for the radar map
+- Real shadcn components (CLI, radix-nova style, `components.json`):
+  dashboard-01 layout with collapsible icon sidebar (`SidebarProvider`,
+  `SidebarInset`, mobile sheet), selectable views (Overview, Hourly,
+  10-Day, Radar, Conditions, Air Quality, Sun & Moon, Alerts), search +
+  saved locations in the sidebar. Lucide icons via npm, plus inline SVG
+  weather icons (`src/components/icons.tsx`); no CDN icon packs.
+- MapLibre GL JS (lazy-loaded chunk) for the 3D radar: pitch + terrain
+  exaggeration 1.3, 2D/3D toggle, RainViewer frames draped over terrain
 - Cloudflare Worker static assets + SPA fallback (`wrangler.toml`,
   `public/_headers` for security headers/CSP)
 - PWA: `public/manifest.webmanifest`, icons in `public/icons/`,
@@ -30,7 +34,10 @@ until then.
 | [Open-Meteo](https://open-meteo.com/) | Forecast, hourly, daily, geocoding search, air quality | CC BY 4.0 attribution in footer. Free tier is non-commercial, ~10,000 calls/day fair use. Keep the site free/non-commercial or buy a plan before monetizing. |
 | [NWS api.weather.gov](https://www.weather.gov/documentation/services-web-API) | Active alerts by point | Public domain. US only. Browsers cannot set the requested User-Agent header, so a future Worker proxy should set it (see below). |
 | [RainViewer](https://www.rainviewer.com/api.html) | Radar tiles, past 2 hours | Free for personal/educational/small community use, attribution required (shown on map + footer). Max radar zoom 7 (layer uses `maxNativeZoom: 7`). LibreWXR is a drop-in alternative if limits bite. |
-| Esri / OpenStreetMap | Basemap tiles (gray canvas base + reference labels) | Attribution on map + footer. CARTO's free tiles now watermark without an API key, so Esri canvas tiles are used instead. |
+| OpenFreeMap / OpenStreetMap | Light-theme vector basemap (`tiles.openfreemap.org/styles/liberty`) | Free, no key, no limits stated. Attribution on map + footer. |
+| Esri / OpenStreetMap | Dark-theme basemap (gray canvas base + reference labels) | OpenFreeMap has no dark style. Attribution on map + footer. |
+| Mapterhorn | Terrain DEM tiles (terrarium WebP) for 3D elevation + hillshade | Free, attribution on map + footer. |
+| MapLibre GL JS | 3D map renderer (BSD) | Lazy-loaded; worker runs from blob (CSP `worker-src blob:`). |
 | Zippopotam | US ZIP -> coordinates | Only for 5-digit ZIP searches. |
 | BigDataCloud | Reverse geocode for geolocation label | Only when the user grants location. Falls back to "Current location". |
 
@@ -64,19 +71,16 @@ npm run build    # tsc --noEmit && vite build -> dist/
 npm run preview  # serve the production build locally
 ```
 
-## Deploy (not done yet)
+## Deploy
 
-Domain and deploy are Caleb's call. When ready:
+Live at https://nextweather.lakewoodlodge.workers.dev. Workers Builds
+(trigger on `main`: `npm run build` + `npx wrangler deploy`, build token
+4) deploys every push. Manual fallback: `npm run build && npx wrangler
+deploy`. Asset security headers come from `public/_headers`.
 
-```bash
-npm run build
-npx wrangler deploy   # Worker "nextweather", assets from ./dist
-```
-
-Before first deploy: replace the placeholder host in
-`public/sitemap.xml`, add the custom domain/route in Cloudflare, and
-verify security headers on the live URL (asset headers come from
-`public/_headers`, which Workers serves for static files).
+PNG PWA icons exist locally in `public/icons/` but are not in the repo
+(text-only push path); an SVG icon is in the repo and used as favicon /
+manifest fallback. Add the PNGs via GitHub web upload when convenient.
 
 ### Future: Worker API proxy
 

@@ -1,4 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// NextWeather main site: shadcn dashboard-01 layout (collapsible sidebar,
+// SidebarInset, header with trigger + search) with selectable data views.
+// 3D radar (MapLibre) is lazy-loaded so it stays out of the initial bundle.
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CalendarDays,
+  Clock,
+  Gauge,
+  LayoutDashboard,
+  LocateFixed,
+  Monitor,
+  Moon,
+  Plus,
+  Radar as RadarIcon,
+  Search,
+  Star,
+  Sun,
+  SunMoon,
+  TriangleAlert,
+  Wind,
+  X,
+} from 'lucide-react';
 import {
   fetchAirQuality,
   fetchAlerts,
@@ -32,11 +53,53 @@ import {
   type SummaryHour,
   type Units,
 } from './lib/weather';
-import { AlertIcon, CheckIcon, ChevronIcon, LocateIcon, LogoIcon, SearchIcon, StarIcon, WeatherIcon } from './components/icons';
-import { Badge, Button, Card, CardLabel, Skeleton } from './components/ui/primitives';
-import Radar from './components/Radar';
+import { AlertIcon, CheckIcon, ChevronIcon, LogoIcon, WeatherIcon } from './components/icons';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardContent } from '@/components/ui/card';
+import { Separator } from '@/components/ui/separator';
+import { Skeleton } from '@/components/ui/skeleton';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuAction,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarRail,
+  SidebarTrigger,
+  useSidebar,
+} from '@/components/ui/sidebar';
+
+const Radar = lazy(() => import('./components/Radar'));
 
 type ThemePref = 'dark' | 'light' | 'system';
+type View = 'overview' | 'hourly' | 'daily' | 'radar' | 'conditions' | 'air' | 'sunmoon' | 'alerts';
+
+const NAV: Array<{ view: View; label: string; icon: typeof LayoutDashboard }> = [
+  { view: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { view: 'hourly', label: 'Hourly', icon: Clock },
+  { view: 'daily', label: '10-Day', icon: CalendarDays },
+  { view: 'radar', label: 'Radar', icon: RadarIcon },
+  { view: 'conditions', label: 'Conditions', icon: Gauge },
+  { view: 'air', label: 'Air Quality', icon: Wind },
+  { view: 'sunmoon', label: 'Sun & Moon', icon: SunMoon },
+  { view: 'alerts', label: 'Alerts', icon: TriangleAlert },
+];
+
+function viewFromHash(): View {
+  const v = window.location.hash.replace(/^#\/?/, '') as View;
+  return NAV.some((n) => n.view === v) ? v : 'overview';
+}
 
 const SEED_FAVORITES: Place[] = [
   { id: 'fav-lakewood', name: 'Lakewood', admin1: 'CO', country: 'United States', lat: 39.7047, lon: -105.0814 },
@@ -123,6 +186,7 @@ export default function App() {
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true,
   );
   const [route, setRoute] = useState(window.location.pathname);
+  const [view, setViewState] = useState<View>(viewFromHash);
 
   const [forecast, setForecast] = useState<Forecast | null>(null);
   const [aqi, setAqi] = useState<AirQuality | null>(null);
@@ -142,6 +206,7 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
 
   useEffect(() => {
@@ -167,7 +232,6 @@ export default function App() {
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const p = await reverseGeocode(pos.coords.latitude, pos.coords.longitude);
-        // Never override a place the user picked while the prompt was open.
         if (!cancelled && !chosenRef.current) setPlace(p);
       },
       () => {
@@ -188,14 +252,27 @@ export default function App() {
   useEffect(() => save('nw:theme', themePref), [themePref]);
 
   useEffect(() => {
-    const onPop = () => setRoute(window.location.pathname);
+    const onPop = () => {
+      setRoute(window.location.pathname);
+      setViewState(viewFromHash());
+    };
     window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    window.addEventListener('hashchange', onPop);
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      window.removeEventListener('hashchange', onPop);
+    };
   }, []);
 
   const navigate = useCallback((path: string) => {
     window.history.pushState(null, '', path);
     setRoute(path);
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const setView = useCallback((v: View) => {
+    setViewState(v);
+    window.history.replaceState(null, '', v === 'overview' ? window.location.pathname : `#/${v}`);
     window.scrollTo({ top: 0 });
   }, []);
 
@@ -283,167 +360,256 @@ export default function App() {
     setThemePref((t) => (t === 'dark' ? 'light' : t === 'light' ? 'system' : 'dark'));
   };
 
-  if (route === '/privacy' || route === '/terms') {
-    return (
-      <div className="wrap">
-        <Header
-          units={units}
-          themePref={themePref}
-          onUnits={() => setUnits((u) => (u === 'imperial' ? 'metric' : 'imperial'))}
-          onTheme={cycleTheme}
-          onSelect={setPlace}
-          onHome={() => navigate('/')}
-          simple
-        />
-        {route === '/privacy' ? <PrivacyPage /> : <TermsPage />}
-        <Footer navigate={navigate} />
-      </div>
-    );
-  }
+  const alertCount = alerts?.length ?? 0;
+  const isLegal = route === '/privacy' || route === '/terms';
 
   return (
-    <div className="wrap">
-      <Header
-        units={units}
-        themePref={themePref}
-        onUnits={() => setUnits((u) => (u === 'imperial' ? 'metric' : 'imperial'))}
-        onTheme={cycleTheme}
-        onSelect={setPlace}
-        onHome={() => navigate('/')}
-      />
-
-      <nav className="mb-3.5 flex flex-wrap gap-2" aria-label="Saved locations">
-        {favorites.map((fav) => (
-          <div key={fav.id} className={`fav ${samePlace(fav, place) ? 'on' : ''}`}>
-            <button
-              type="button"
-              className="cursor-pointer bg-transparent border-none p-0 font-inherit text-inherit"
-              style={{ font: 'inherit', color: 'inherit' }}
-              onClick={() => setPlace(fav)}
-              aria-pressed={samePlace(fav, place)}
-            >
-              {chipLabel(fav)}{' '}
-              <b>{favTemps.has(fav.id) ? formatTemp(favTemps.get(fav.id), units) : ''}</b>
-            </button>
-            <button
-              type="button"
-              className="remove"
-              aria-label={`Remove ${chipLabel(fav)} from favorites`}
-              onClick={() => setFavorites((favs) => favs.filter((f) => f.id !== fav.id))}
-            >
-              ×
-            </button>
-          </div>
-        ))}
-        <button type="button" className="fav" onClick={toggleFavorite} aria-pressed={isFavorite}>
-          <StarIcon filled={isFavorite} />
-          {isFavorite ? `Saved` : `Add ${place.name}`}
-        </button>
-      </nav>
-
-      <AlertsBanner
-        alerts={alerts}
-        unavailable={alertsUnavailable}
+    <TooltipProvider>
+    <SidebarProvider>
+      <AppSidebar
+        view={view}
+        setView={(v) => {
+          if (isLegal) navigate('/');
+          setView(v);
+        }}
+        alertCount={alertCount}
         place={place}
-        fetchedAt={fetchedAt}
-        loading={loading && !forecast}
-        timezone={forecast?.timezone}
+        favorites={favorites}
+        favTemps={favTemps}
+        units={units}
+        isFavorite={isFavorite}
+        onSelect={setPlace}
+        onRemoveFavorite={(id) => setFavorites((favs) => favs.filter((f) => f.id !== id))}
+        onToggleFavorite={toggleFavorite}
+        onHome={() => {
+          navigate('/');
+          setView('overview');
+        }}
       />
+      <SidebarInset>
+        <header className="sticky top-0 z-40 flex h-14 shrink-0 items-center gap-2 border-b bg-background/95 px-3 backdrop-blur sm:px-4">
+          <SidebarTrigger />
+          <Separator orientation="vertical" className="mr-1 h-5" />
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold leading-tight">
+              {isLegal ? (route === '/privacy' ? 'Privacy' : 'Terms') : chipLabel(place)}
+            </div>
+            <div className="truncate text-xs leading-tight text-muted-foreground">
+              {isLegal ? 'NextWeather' : NAV.find((n) => n.view === view)?.label}
+            </div>
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <div className="hidden w-72 lg:block">
+              <SearchBox onSelect={setPlace} compact />
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setUnits((u) => (u === 'imperial' ? 'metric' : 'imperial'))}
+              aria-label="Toggle units"
+            >
+              {units === 'imperial' ? '°F / mph' : '°C / km/h'}
+            </Button>
+            <Button variant="outline" size="sm" onClick={cycleTheme} aria-label="Toggle theme">
+              {themePref === 'dark' ? <Moon /> : themePref === 'light' ? <Sun /> : <Monitor />}
+              <span className="max-sm:hidden">
+                {themePref === 'dark' ? 'Dark' : themePref === 'light' ? 'Light' : 'System'}
+              </span>
+            </Button>
+          </div>
+        </header>
 
-      {error && forecast && (
-        <div className="alert" style={{ borderLeftColor: 'var(--warn)' }} role="status">
-          <AlertIcon />
-          <span>{error}</span>
+        <div className="mx-auto w-full max-w-6xl flex-1 p-3 sm:p-4">
+          {isLegal ? (
+            route === '/privacy' ? (
+              <PrivacyPage />
+            ) : (
+              <TermsPage />
+            )
+          ) : (
+            <>
+              {view !== 'alerts' && (
+                <AlertsBanner
+                  alerts={alerts}
+                  unavailable={alertsUnavailable}
+                  place={place}
+                  fetchedAt={fetchedAt}
+                  loading={loading && !forecast}
+                  timezone={forecast?.timezone}
+                />
+              )}
+              {error && forecast && (
+                <div className="alert" style={{ borderLeftColor: 'var(--warn)' }} role="status">
+                  <AlertIcon />
+                  <span>{error}</span>
+                </div>
+              )}
+              {!forecast && loading && <DashboardSkeleton />}
+              {!forecast && !loading && (
+                <Card>
+                  <CardContent className="py-12 text-center">
+                    <p className="text-[17px] font-semibold">Forecast unavailable</p>
+                    <p className="mt-1.5 text-sm text-muted-foreground">
+                      {error ?? 'Something went wrong loading weather data.'}
+                    </p>
+                    <Button className="mt-4" onClick={() => loadData(place)}>
+                      Try again
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+              {forecast && (
+                <Views
+                  view={view}
+                  place={place}
+                  forecast={forecast}
+                  aqi={aqi}
+                  alerts={alerts}
+                  alertsUnavailable={alertsUnavailable}
+                  units={units}
+                  theme={theme}
+                  stale={stale}
+                  loading={loading}
+                  fetchedAt={fetchedAt}
+                  expandedDay={expandedDay}
+                  setExpandedDay={setExpandedDay}
+                />
+              )}
+            </>
+          )}
+          <Footer navigate={navigate} />
         </div>
-      )}
-
-      {!forecast && loading && <DashboardSkeleton />}
-
-      {!forecast && !loading && (
-        <Card className="text-center py-12">
-          <p className="font-semibold text-[17px]">Forecast unavailable</p>
-          <p className="mt-1.5 text-sm" style={{ color: 'var(--muted)' }}>
-            {error ?? 'Something went wrong loading weather data.'}
-          </p>
-          <Button className="mt-4" onClick={() => loadData(place)}>
-            Try again
-          </Button>
-        </Card>
-      )}
-
-      {forecast && (
-        <Dashboard
-          place={place}
-          forecast={forecast}
-          aqi={aqi}
-          units={units}
-          theme={theme}
-          stale={stale}
-          loading={loading}
-          fetchedAt={fetchedAt}
-          expandedDay={expandedDay}
-          setExpandedDay={setExpandedDay}
-        />
-      )}
-
-      <Footer navigate={navigate} />
-    </div>
+      </SidebarInset>
+    </SidebarProvider>
+    </TooltipProvider>
   );
 }
 
-function Header({
+function AppSidebar({
+  view,
+  setView,
+  alertCount,
+  place,
+  favorites,
+  favTemps,
   units,
-  themePref,
-  onUnits,
-  onTheme,
+  isFavorite,
   onSelect,
+  onRemoveFavorite,
+  onToggleFavorite,
   onHome,
-  simple,
 }: {
+  view: View;
+  setView: (v: View) => void;
+  alertCount: number;
+  place: Place;
+  favorites: Place[];
+  favTemps: Map<string, number>;
   units: Units;
-  themePref: ThemePref;
-  onUnits: () => void;
-  onTheme: () => void;
+  isFavorite: boolean;
   onSelect: (p: Place) => void;
+  onRemoveFavorite: (id: string) => void;
+  onToggleFavorite: () => void;
   onHome: () => void;
-  simple?: boolean;
 }) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  const pick = (v: View) => {
+    setView(v);
+    if (isMobile) setOpenMobile(false);
+  };
+  const pickPlace = (p: Place) => {
+    onSelect(p);
+    if (isMobile) setOpenMobile(false);
+  };
   return (
-    <header className="flex flex-wrap items-center gap-3 pt-1.5 pb-3.5">
-      <button
-        type="button"
-        onClick={onHome}
-        className="flex items-center gap-2.5 bg-transparent border-none cursor-pointer p-0"
-        style={{ color: 'var(--text)' }}
-        aria-label="NextWeather home"
-      >
-        <span
-          className="grid place-items-center text-white"
-          style={{
-            width: 32,
-            height: 32,
-            borderRadius: 9,
-            background: 'linear-gradient(135deg,#0ea5e9,#2563eb)',
-          }}
-        >
-          <LogoIcon />
-        </span>
-        <span className="text-[18px] font-bold tracking-tight">NextWeather</span>
-      </button>
-      {!simple && <SearchBox onSelect={onSelect} />}
-      <div className="flex gap-2 ml-auto">
-        <Button onClick={onUnits} aria-label="Toggle units">
-          {units === 'imperial' ? '°F / mph' : '°C / km/h'}
-        </Button>
-        <Button onClick={onTheme} aria-label="Toggle theme">
-          {themePref === 'dark' ? 'Dark' : themePref === 'light' ? 'Light' : 'System'}
-        </Button>
-      </div>
-    </header>
+    <Sidebar collapsible="icon">
+      <SidebarHeader>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton size="lg" onClick={onHome} tooltip="NextWeather">
+              <span
+                className="grid size-8 shrink-0 place-items-center text-white"
+                style={{ borderRadius: 9, background: 'linear-gradient(135deg,#0ea5e9,#2563eb)' }}
+              >
+                <LogoIcon />
+              </span>
+              <span className="truncate text-base font-bold tracking-tight">NextWeather</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+        <div className="px-1 group-data-[collapsible=icon]:hidden">
+          <SearchBox onSelect={pickPlace} compact />
+        </div>
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarGroupLabel>Weather</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {NAV.map((item) => (
+                <SidebarMenuItem key={item.view}>
+                  <SidebarMenuButton
+                    isActive={view === item.view}
+                    tooltip={item.label}
+                    onClick={() => pick(item.view)}
+                  >
+                    <item.icon />
+                    <span>{item.label}</span>
+                  </SidebarMenuButton>
+                  {item.view === 'alerts' && alertCount > 0 && (
+                    <SidebarMenuBadge>{alertCount}</SidebarMenuBadge>
+                  )}
+                </SidebarMenuItem>
+              ))}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+        <SidebarGroup>
+          <SidebarGroupLabel>Saved locations</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {favorites.map((fav) => (
+                <SidebarMenuItem key={fav.id}>
+                  <SidebarMenuButton
+                    isActive={samePlace(fav, place)}
+                    tooltip={chipLabel(fav)}
+                    onClick={() => pickPlace(fav)}
+                  >
+                    <Star className={samePlace(fav, place) ? 'fill-current' : ''} />
+                    <span className="truncate">{chipLabel(fav)}</span>
+                    <span className="ml-auto text-xs font-semibold text-muted-foreground">
+                      {favTemps.has(fav.id) ? formatTemp(favTemps.get(fav.id), units) : ''}
+                    </span>
+                  </SidebarMenuButton>
+                  <SidebarMenuAction
+                    aria-label={`Remove ${chipLabel(fav)} from favorites`}
+                    onClick={() => onRemoveFavorite(fav.id)}
+                  >
+                    <X />
+                  </SidebarMenuAction>
+                </SidebarMenuItem>
+              ))}
+              <SidebarMenuItem>
+                <SidebarMenuButton tooltip={isFavorite ? 'Saved' : `Add ${place.name}`} onClick={onToggleFavorite}>
+                  {isFavorite ? <Star className="fill-current" /> : <Plus />}
+                  <span className="truncate">{isFavorite ? 'Saved' : `Add ${place.name}`}</span>
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter>
+        <p className="px-2 text-[11px] leading-snug text-muted-foreground group-data-[collapsible=icon]:hidden">
+          Free public weather. No account, no tracking cookies.
+        </p>
+      </SidebarFooter>
+      <SidebarRail />
+    </Sidebar>
   );
 }
 
-function SearchBox({ onSelect }: { onSelect: (p: Place) => void }) {
+function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compact?: boolean }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Place[]>([]);
   const [open, setOpen] = useState(false);
@@ -502,12 +668,10 @@ function SearchBox({ onSelect }: { onSelect: (p: Place) => void }) {
   };
 
   return (
-    <div className="relative flex-1 min-w-[200px] max-w-[460px] max-md:order-3 max-md:max-w-none max-md:basis-full">
-      <div className="flex gap-2">
-        <div className="relative flex-1">
-          <span className="absolute left-[11px] top-[10px]" style={{ color: 'var(--muted)' }}>
-            <SearchIcon />
-          </span>
+    <div className="relative">
+      <div className="flex gap-1.5">
+        <div className="relative min-w-0 flex-1">
+          <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -527,8 +691,7 @@ function SearchBox({ onSelect }: { onSelect: (p: Place) => void }) {
             }}
             placeholder="Search city or ZIP..."
             aria-label="Search city or ZIP"
-            className="w-full rounded-[10px] py-[9px] pr-3 pl-9 text-sm outline-none"
-            style={{ background: 'var(--card)', border: '1px solid var(--border)', color: 'var(--text)' }}
+            className="h-9 w-full rounded-md border border-input bg-background py-1.5 pl-8 pr-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           />
           {open && results.length > 0 && (
             <div className="search-results" role="listbox" aria-label="Search results">
@@ -549,9 +712,15 @@ function SearchBox({ onSelect }: { onSelect: (p: Place) => void }) {
             </div>
           )}
         </div>
-        <Button onClick={locate} aria-label="Use my location" title="Use my location">
-          <LocateIcon />
-          <span className="max-sm:hidden">{locating ? 'Locating...' : 'Locate'}</span>
+        <Button
+          variant="outline"
+          size={compact ? 'icon' : 'sm'}
+          className="size-9 shrink-0"
+          onClick={locate}
+          aria-label="Use my location"
+          title={locating ? 'Locating...' : 'Use my location'}
+        >
+          <LocateFixed />
         </Button>
       </div>
       {geoError && (
@@ -579,9 +748,7 @@ function AlertsBanner({
   timezone?: string;
 }) {
   if (loading) return <Skeleton style={{ height: 44, marginBottom: 14 }} />;
-  const checked = fetchedAt
-    ? clockInZone(fetchedAt, timezone)
-    : null;
+  const checked = fetchedAt ? clockInZone(fetchedAt, timezone) : null;
 
   if (unavailable || alerts === null) {
     return (
@@ -640,31 +807,41 @@ function AlertsBanner({
 
 function DashboardSkeleton() {
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5" aria-label="Loading forecast">
+    <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2" aria-label="Loading forecast">
       <Skeleton className="md:col-span-2" style={{ height: 220 }} />
       <Skeleton className="md:col-span-2" style={{ height: 180 }} />
-      <Skeleton className="md:col-span-2" style={{ height: 200 }} />
-      <Skeleton style={{ height: 380 }} />
-      <Skeleton style={{ height: 380 }} />
+      <Skeleton style={{ height: 320 }} />
+      <Skeleton style={{ height: 320 }} />
     </div>
   );
 }
 
-function Dashboard({
-  place,
-  forecast: f,
-  aqi,
-  units,
-  theme,
-  stale,
-  loading,
-  fetchedAt,
-  expandedDay,
-  setExpandedDay,
+function SectionCard({
+  title,
+  className = '',
+  children,
 }: {
+  title: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <Card className={className}>
+      <CardContent className="p-4 sm:p-5">
+        <div className="nw-label">{title}</div>
+        {children}
+      </CardContent>
+    </Card>
+  );
+}
+
+interface ViewProps {
+  view: View;
   place: Place;
   forecast: Forecast;
   aqi: AirQuality | null;
+  alerts: WeatherAlert[] | null;
+  alertsUnavailable: boolean;
   units: Units;
   theme: 'dark' | 'light';
   stale: boolean;
@@ -672,22 +849,124 @@ function Dashboard({
   fetchedAt: number | null;
   expandedDay: number | null;
   setExpandedDay: (i: number | null) => void;
-}) {
-  const nowIdx = currentHourIndex(f);
-  const cur = f.current;
-  const info = weatherCodeInfo(cur.weather_code, cur.is_day === 1);
-  const today = dateLabel(f.daily.time[0]);
-  const tzAbbr = useMemo(() => {
-    try {
-      const parts = new Intl.DateTimeFormat('en-US', { timeZone: f.timezone, timeZoneName: 'short' }).formatToParts(
-        new Date(),
-      );
-      return parts.find((p) => p.type === 'timeZoneName')?.value ?? '';
-    } catch {
-      return '';
-    }
-  }, [f.timezone]);
+}
 
+function Views(props: ViewProps) {
+  const { view, place, forecast: f, units, theme } = props;
+  const hero = <HeroCard {...props} />;
+  const hourly = <HourlyCard forecast={f} units={units} />;
+  const conditions = <ConditionsCard forecast={f} units={units} />;
+  const daily = (
+    <SectionCard title="10-day forecast">
+      <DailyList
+        forecast={f}
+        units={units}
+        expandedDay={props.expandedDay}
+        setExpandedDay={props.setExpandedDay}
+      />
+    </SectionCard>
+  );
+  const radarCard = (full: boolean) => (
+    <SectionCard title="Radar · past 2 hours · 3D terrain">
+      <Suspense fallback={<Skeleton style={{ height: full ? 420 : 320 }} />}>
+        <Radar place={place} theme={theme} timezone={f.timezone} full={full} />
+      </Suspense>
+    </SectionCard>
+  );
+  const air = <AirQualityCard aqi={props.aqi} />;
+  const sun = <SunCard forecast={f} />;
+  const moon = <MoonCard />;
+
+  switch (view) {
+    case 'hourly':
+      return (
+        <main className="grid gap-3.5">
+          {hero}
+          {hourly}
+          {conditions}
+        </main>
+      );
+    case 'daily':
+      return (
+        <main className="grid gap-3.5">
+          {hero}
+          {daily}
+        </main>
+      );
+    case 'radar':
+      return <main className="grid gap-3.5">{radarCard(true)}</main>;
+    case 'conditions':
+      return (
+        <main className="grid gap-3.5">
+          {hero}
+          {conditions}
+          <div className="grid gap-3.5 md:grid-cols-2">
+            {air}
+            {sun}
+          </div>
+        </main>
+      );
+    case 'air':
+      return (
+        <main className="grid gap-3.5">
+          {hero}
+          {air}
+          {conditions}
+        </main>
+      );
+    case 'sunmoon':
+      return (
+        <main className="grid gap-3.5">
+          {hero}
+          <div className="grid gap-3.5 md:grid-cols-2">
+            {sun}
+            {moon}
+          </div>
+          {daily}
+        </main>
+      );
+    case 'alerts':
+      return (
+        <main className="grid gap-3.5">
+          <SectionCard title={`Alerts · ${chipLabel(place)}`}>
+            <AlertsBanner
+              alerts={props.alerts}
+              unavailable={props.alertsUnavailable}
+              place={place}
+              fetchedAt={props.fetchedAt}
+              loading={false}
+              timezone={f.timezone}
+            />
+            <p className="text-[12.5px] text-muted-foreground">
+              Official warnings come from the National Weather Service. Not for life-safety decisions; check{' '}
+              <a href="https://www.weather.gov/" target="_blank" rel="noreferrer" className="underline">
+                weather.gov
+              </a>{' '}
+              and follow local guidance.
+            </p>
+          </SectionCard>
+          {hero}
+        </main>
+      );
+    default:
+      return (
+        <main className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+          <div className="md:col-span-2">{hero}</div>
+          <div className="md:col-span-2">{hourly}</div>
+          <div className="md:col-span-2">{conditions}</div>
+          {radarCard(false)}
+          <div className="grid content-start gap-3.5">
+            {air}
+            {sun}
+          </div>
+          <div className="md:col-span-2">{daily}</div>
+        </main>
+      );
+  }
+}
+
+function useDerived(f: Forecast, units: Units) {
+  const nowIdx = currentHourIndex(f);
   const summaryHours: SummaryHour[] = useMemo(
     () =>
       f.hourly.time.slice(nowIdx, nowIdx + 24).map((t, k) => {
@@ -705,7 +984,104 @@ function Dashboard({
       }),
     [f, nowIdx],
   );
-  const summary = summarizeNext24(summaryHours, units);
+  return { nowIdx, summaryHours, summary: summarizeNext24(summaryHours, units) };
+}
+
+function HeroCard({ place, forecast: f, units, stale, loading, fetchedAt }: ViewProps) {
+  const cur = f.current;
+  const info = weatherCodeInfo(cur.weather_code, cur.is_day === 1);
+  const today = dateLabel(f.daily.time[0]);
+  const { summary } = useDerived(f, units);
+  const tzAbbr = useMemo(() => {
+    try {
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: f.timezone, timeZoneName: 'short' }).formatToParts(
+        new Date(),
+      );
+      return parts.find((p) => p.type === 'timeZoneName')?.value ?? '';
+    } catch {
+      return '';
+    }
+  }, [f.timezone]);
+
+  return (
+    <Card>
+      <CardContent className="p-4 sm:p-5">
+        <div className="flex flex-wrap justify-between gap-4">
+          <div className="min-w-0">
+            <div className="text-[15px] font-semibold">
+              {place.name}
+              {place.admin1 ? `, ${place.admin1}` : ''}{' '}
+              <span className="font-medium text-muted-foreground">
+                · {today.weekday}, {today.short} · {timeLabel(cur.time)} {tzAbbr}
+              </span>
+              {stale && (
+                <>
+                  {' '}
+                  <Badge variant="destructive">Stale data</Badge>
+                </>
+              )}
+              {loading && !stale && (
+                <>
+                  {' '}
+                  <Badge variant="secondary">Updating...</Badge>
+                </>
+              )}
+            </div>
+            <div className="text-[84px] font-[750] leading-[1.05] tracking-[-0.04em] max-md:text-[64px]">
+              {formatTemp(cur.temperature_2m, units)}
+            </div>
+            <div className="text-[17px] font-semibold">{info.label}</div>
+            <div className="mt-1 text-[13.5px] text-muted-foreground">
+              Feels like {formatTemp(cur.apparent_temperature, units)} · H{' '}
+              {formatTemp(f.daily.temperature_2m_max[0], units)} / L {formatTemp(f.daily.temperature_2m_min[0], units)}
+              {fetchedAt ? ` · Updated ${clockInZone(fetchedAt, f.timezone)}` : ''}
+            </div>
+          </div>
+          <div className="self-center max-md:self-start" style={{ color: 'var(--sky)' }}>
+            <WeatherIcon kind={info.icon} size={110} strokeWidth={1.3} />
+          </div>
+        </div>
+        <div className="mt-3.5 rounded-xl border bg-secondary px-3.5 py-3 text-sm">
+          <b style={{ color: 'var(--sky)' }}>Next 24 hours:</b> {summary}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function HourlyCard({ forecast: f, units }: { forecast: Forecast; units: Units }) {
+  const { nowIdx, summaryHours } = useDerived(f, units);
+  return (
+    <SectionCard title="Hourly · next 24 hours">
+      <div className="hours">
+        {summaryHours.map((h, k) => {
+          const i = nowIdx + k;
+          const hi = weatherCodeInfo(h.weatherCode, (f.hourly.is_day[i] ?? 1) === 1);
+          return (
+            <div key={h.time} className={`hour ${k === 0 ? 'now' : ''}`}>
+              <div className="text-[11.5px] font-semibold text-muted-foreground">
+                {k === 0 ? 'Now' : hourLabel(h.time)}
+              </div>
+              <div className="my-1.5 flex justify-center" style={{ color: 'var(--sky)' }}>
+                <WeatherIcon kind={hi.icon} size={22} />
+              </div>
+              <div className="font-bold">{formatTemp(h.tempF, units)}</div>
+              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--sky)' }}>
+                {h.precipProb != null ? `${Math.round(h.precipProb)}%` : '--'}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <TempChart temps={summaryHours.map((h) => h.tempF)} probs={summaryHours.map((h) => h.precipProb)} />
+    </SectionCard>
+  );
+}
+
+function ConditionsCard({ forecast: f, units }: { forecast: Forecast; units: Units }) {
+  const { nowIdx } = useDerived(f, units);
+  const cur = f.current;
+  const info = weatherCodeInfo(cur.weather_code, cur.is_day === 1);
   const moon = moonPhase(new Date());
   const dewPoint = f.hourly.dew_point_2m[nowIdx];
   const visibility = f.hourly.visibility[nowIdx];
@@ -713,157 +1089,52 @@ function Dashboard({
   const trend = pressureTrend(f.hourly.pressure_msl.slice(Math.max(0, nowIdx - 3), nowIdx + 1));
   const gustNext12 = Math.max(0, ...f.hourly.wind_gusts_10m.slice(nowIdx, nowIdx + 12).map((g) => g ?? 0));
   const snowToday = snowfallToInches(f.daily.snowfall_sum[0], f.dailyUnits.snowfall_sum);
-
   return (
-    <main className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-      <Card className="md:col-span-2">
-        <div className="flex flex-wrap justify-between gap-4">
-          <div className="min-w-0">
-            <div className="text-[15px] font-semibold">
-              {place.name}
-              {place.admin1 ? `, ${place.admin1}` : ''}{' '}
-              <span className="font-medium" style={{ color: 'var(--muted)' }}>
-                · {today.weekday}, {today.short} · {timeLabel(cur.time)} {tzAbbr}
-              </span>
-              {stale && (
-                <>
-                  {' '}
-                  <Badge tone="stale">Stale data</Badge>
-                </>
-              )}
-              {loading && !stale && (
-                <>
-                  {' '}
-                  <Badge>Updating...</Badge>
-                </>
-              )}
-            </div>
-            <div className="text-[84px] max-md:text-[64px] font-[750] leading-[1.05] tracking-[-0.04em]">
-              {formatTemp(cur.temperature_2m, units)}
-            </div>
-            <div className="text-[17px] font-semibold">{info.label}</div>
-            <div className="mt-1 text-[13.5px]" style={{ color: 'var(--muted)' }}>
-              Feels like {formatTemp(cur.apparent_temperature, units)} · H{' '}
-              {formatTemp(f.daily.temperature_2m_max[0], units)} / L {formatTemp(f.daily.temperature_2m_min[0], units)}
-              {fetchedAt
-                ? ` · Updated ${clockInZone(fetchedAt, f.timezone)}`
-                : ''}
-            </div>
-          </div>
-          <div className="self-center max-md:self-start" style={{ color: 'var(--accent)' }}>
-            <WeatherIcon kind={info.icon} size={110} strokeWidth={1.3} />
-          </div>
-        </div>
-        <div
-          className="mt-3.5 rounded-xl border px-3.5 py-3 text-sm"
-          style={{ background: 'var(--card2)', borderColor: 'var(--border)' }}
-        >
-          <b style={{ color: 'var(--accent)' }}>Next 24 hours:</b> {summary}
-        </div>
-      </Card>
-
-      <Card className="md:col-span-2">
-        <CardLabel>Hourly · next 24 hours</CardLabel>
-        <div className="hours">
-          {summaryHours.map((h, k) => {
-            const i = nowIdx + k;
-            const hi = weatherCodeInfo(h.weatherCode, (f.hourly.is_day[i] ?? 1) === 1);
-            return (
-              <div key={h.time} className={`hour ${k === 0 ? 'now' : ''}`}>
-                <div className="text-[11.5px] font-semibold" style={{ color: 'var(--muted)' }}>
-                  {k === 0 ? 'Now' : hourLabel(h.time)}
-                </div>
-                <div className="my-1.5 flex justify-center" style={{ color: 'var(--accent)' }}>
-                  <WeatherIcon kind={hi.icon} size={22} />
-                </div>
-                <div className="font-bold">{formatTemp(h.tempF, units)}</div>
-                <div className="text-[11.5px] font-semibold" style={{ color: 'var(--accent)' }}>
-                  {h.precipProb != null ? `${Math.round(h.precipProb)}%` : '--'}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-        <TempChart temps={summaryHours.map((h) => h.tempF)} probs={summaryHours.map((h) => h.precipProb)} />
-      </Card>
-
-      <Card className="md:col-span-2">
-        <CardLabel>Conditions</CardLabel>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-          <Detail
-            k="Wind"
-            v={`${windDirection(cur.wind_direction_10m)} ${formatWind(cur.wind_speed_10m, units)}`}
-            s={`Gusts to ${formatWind(Math.max(cur.wind_gusts_10m, gustNext12), units)} in next 12h`}
-          />
-          <Detail
-            k="Humidity"
-            v={`${Math.round(cur.relative_humidity_2m)}%`}
-            s={`Dew point ${formatTemp(dewPoint, units)}`}
-          />
-          <Detail k="Pressure" v={formatPressure(cur.pressure_msl, units)} s={trend} />
-          <Detail
-            k="UV index"
-            v={uvNow != null ? `${Math.round(uvNow)} ${uvLabel(uvNow)}` : '--'}
-            s={`Peak ${f.daily.uv_index_max[0] != null ? Math.round(f.daily.uv_index_max[0]) : '--'} today`}
-          />
-          <Detail k="Visibility" v={formatVisibility(visibility, units)} s={info.label} />
-          <Detail
-            k="Precip today"
-            v={formatPrecip(f.daily.precipitation_sum[0], units)}
-            s={
-              snowToday != null && snowToday >= 0.1
-                ? `Snow ${formatPrecip(snowToday, units)}, ${Math.round(f.daily.precipitation_probability_max[0] ?? 0)}% chance`
-                : `${Math.round(f.daily.precipitation_probability_max[0] ?? 0)}% chance of precip`
-            }
-          />
-          <Detail k="Cloud cover" v={`${Math.round(cur.cloud_cover)}%`} s={cur.cloud_cover > 70 ? 'Mostly cloudy' : cur.cloud_cover > 30 ? 'Partly cloudy' : 'Mostly clear'} />
-          <Detail
-            k="Moon"
-            v={moon.name}
-            s={`${Math.round(moon.illumination * 100)}% illuminated`}
-          />
-        </div>
-      </Card>
-
-      <Card>
-        <CardLabel>Radar · past 2 hours</CardLabel>
-        <Radar place={place} theme={theme} timezone={f.timezone} />
-      </Card>
-
-      <div className="grid gap-3.5 content-start">
-        <AirQualityCard aqi={aqi} />
-        <SunCard forecast={f} />
-      </div>
-
-      <Card className="md:col-span-2">
-        <CardLabel>10-day forecast</CardLabel>
-        <DailyList
-          forecast={f}
-          units={units}
-          expandedDay={expandedDay}
-          setExpandedDay={setExpandedDay}
+    <SectionCard title="Conditions">
+      <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+        <Detail
+          k="Wind"
+          v={`${windDirection(cur.wind_direction_10m)} ${formatWind(cur.wind_speed_10m, units)}`}
+          s={`Gusts to ${formatWind(Math.max(cur.wind_gusts_10m, gustNext12), units)} in next 12h`}
         />
-      </Card>
-    </main>
+        <Detail
+          k="Humidity"
+          v={`${Math.round(cur.relative_humidity_2m)}%`}
+          s={`Dew point ${formatTemp(dewPoint, units)}`}
+        />
+        <Detail k="Pressure" v={formatPressure(cur.pressure_msl, units)} s={trend} />
+        <Detail
+          k="UV index"
+          v={uvNow != null ? `${Math.round(uvNow)} ${uvLabel(uvNow)}` : '--'}
+          s={`Peak ${f.daily.uv_index_max[0] != null ? Math.round(f.daily.uv_index_max[0]) : '--'} today`}
+        />
+        <Detail k="Visibility" v={formatVisibility(visibility, units)} s={info.label} />
+        <Detail
+          k="Precip today"
+          v={formatPrecip(f.daily.precipitation_sum[0], units)}
+          s={
+            snowToday != null && snowToday >= 0.1
+              ? `Snow ${formatPrecip(snowToday, units)}, ${Math.round(f.daily.precipitation_probability_max[0] ?? 0)}% chance`
+              : `${Math.round(f.daily.precipitation_probability_max[0] ?? 0)}% chance of precip`
+          }
+        />
+        <Detail
+          k="Cloud cover"
+          v={`${Math.round(cur.cloud_cover)}%`}
+          s={cur.cloud_cover > 70 ? 'Mostly cloudy' : cur.cloud_cover > 30 ? 'Partly cloudy' : 'Mostly clear'}
+        />
+        <Detail k="Moon" v={moon.name} s={`${Math.round(moon.illumination * 100)}% illuminated`} />
+      </div>
+    </SectionCard>
   );
 }
 
 function Detail({ k, v, s }: { k: string; v: string; s: string }) {
   return (
-    <div
-      className="rounded-xl border p-3 min-w-0"
-      style={{ background: 'var(--card2)', borderColor: 'var(--border)' }}
-    >
-      <div
-        className="text-[11px] font-bold uppercase tracking-[0.06em]"
-        style={{ color: 'var(--muted)' }}
-      >
-        {k}
-      </div>
-      <div className="mt-1 text-[19px] font-bold break-words">{v}</div>
-      <div className="text-xs" style={{ color: 'var(--muted)' }}>
-        {s}
-      </div>
+    <div className="min-w-0 rounded-xl border bg-secondary p-3">
+      <div className="text-[11px] font-bold uppercase tracking-[0.06em] text-muted-foreground">{k}</div>
+      <div className="mt-1 break-words text-[19px] font-bold">{v}</div>
+      <div className="text-xs text-muted-foreground">{s}</div>
     </div>
   );
 }
@@ -903,12 +1174,9 @@ function AirQualityCard({ aqi }: { aqi: AirQuality | null }) {
   const info = aqiInfo(aqi?.usAqi);
   const pos = aqi?.usAqi != null ? Math.min(100, (aqi.usAqi / 300) * 100) : 0;
   return (
-    <Card>
-      <CardLabel>Air quality</CardLabel>
+    <SectionCard title="Air quality">
       {aqi?.usAqi == null ? (
-        <p className="text-sm" style={{ color: 'var(--muted)' }}>
-          Air quality data unavailable for this location right now.
-        </p>
+        <p className="text-sm text-muted-foreground">Air quality data unavailable for this location right now.</p>
       ) : (
         <>
           <div className="flex items-center gap-4">
@@ -917,14 +1185,12 @@ function AirQualityCard({ aqi }: { aqi: AirQuality | null }) {
             </div>
             <div>
               <b>{info.label}</b>
-              <div className="text-[13.5px]" style={{ color: 'var(--muted)' }}>
+              <div className="text-[13.5px] text-muted-foreground">
                 US AQI
                 {aqi.pm25 != null ? ` · PM2.5 ${aqi.pm25.toFixed(1)} µg/m³` : ''}
                 {aqi.ozone != null ? ` · ozone ${Math.round(aqi.ozone)} µg/m³` : ''}
                 <br />
-                {aqi.pollen != null
-                  ? `Pollen ${aqi.pollen.toFixed(0)} grains/m³`
-                  : 'Pollen data not available here'}
+                {aqi.pollen != null ? `Pollen ${aqi.pollen.toFixed(0)} grains/m³` : 'Pollen data not available here'}
               </div>
             </div>
           </div>
@@ -933,7 +1199,7 @@ function AirQualityCard({ aqi }: { aqi: AirQuality | null }) {
           </div>
         </>
       )}
-    </Card>
+    </SectionCard>
   );
 }
 
@@ -950,8 +1216,7 @@ function SunCard({ forecast: f }: { forecast: Forecast }) {
   const cx = 160 + 145 * Math.cos(angle);
   const cy = 62 - 52 * Math.sin(angle);
   return (
-    <Card>
-      <CardLabel>Sun</CardLabel>
+    <SectionCard title="Sun">
       <svg viewBox="0 0 320 70" width="100%" aria-hidden="true">
         <path d="M15 62 A150 62 0 0 1 305 62" fill="none" stroke="#fbbf24" strokeWidth={2.5} strokeDasharray="5 5" />
         {isDay && <circle cx={cx} cy={cy} r={9} fill="#fbbf24" />}
@@ -959,30 +1224,44 @@ function SunCard({ forecast: f }: { forecast: Forecast }) {
       </svg>
       <div className="mt-1.5 flex justify-between text-center">
         <div>
-          <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: 'var(--muted)' }}>
-            Sunrise
-          </div>
+          <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">Sunrise</div>
           <div className="text-[19px] font-bold">{timeLabel(sunrise)}</div>
         </div>
         <div>
-          <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: 'var(--muted)' }}>
-            Daylight
-          </div>
+          <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">Daylight</div>
           <div className="text-[19px] font-bold">{daylightLabel(sunrise, sunset)}</div>
         </div>
         <div>
-          <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: 'var(--muted)' }}>
-            Sunset
-          </div>
+          <div className="text-[11.5px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">Sunset</div>
           <div className="text-[19px] font-bold">{timeLabel(sunset)}</div>
         </div>
       </div>
       {!isDay && (
-        <p className="mt-2 text-center text-[12.5px]" style={{ color: 'var(--muted)' }}>
+        <p className="mt-2 text-center text-[12.5px] text-muted-foreground">
           Night - next sunrise {timeLabel(sunrise)}
         </p>
       )}
-    </Card>
+    </SectionCard>
+  );
+}
+
+function MoonCard() {
+  const moon = moonPhase(new Date());
+  const illum = Math.round(moon.illumination * 100);
+  return (
+    <SectionCard title="Moon">
+      <div className="flex items-center gap-4">
+        <svg viewBox="0 0 64 64" width={64} height={64} aria-hidden="true">
+          <circle cx={32} cy={32} r={26} fill="var(--secondary)" stroke="var(--border)" />
+          <circle cx={32} cy={32} r={26} fill="#fbbf24" opacity={moon.illumination} />
+          <circle cx={32 + (moon.ageDays < 14.77 ? -1 : 1) * 26 * (1 - moon.illumination)} cy={32} r={24} fill="var(--card)" opacity={0.85} />
+        </svg>
+        <div>
+          <div className="text-[20px] font-bold">{moon.name}</div>
+          <div className="text-[13.5px] text-muted-foreground">{illum}% illuminated</div>
+        </div>
+      </div>
+    </SectionCard>
   );
 }
 
@@ -1022,20 +1301,17 @@ function DailyList({
             <button
               type="button"
               className="day-row"
-              style={{ borderBottom: 'none' }}
               onClick={() => setExpandedDay(expanded ? null : i)}
               aria-expanded={expanded}
             >
               <span className="text-sm font-semibold">
                 {i === 0 ? 'Today' : label.weekday}
-                <span className="block text-xs font-medium" style={{ color: 'var(--muted)' }}>
-                  {label.short}
-                </span>
+                <span className="block text-xs font-medium text-muted-foreground">{label.short}</span>
               </span>
-              <span style={{ color: 'var(--accent2)' }}>
+              <span style={{ color: 'var(--amber)' }}>
                 <WeatherIcon kind={info.icon} size={22} />
               </span>
-              <span className="text-[12.5px] font-semibold" style={{ color: 'var(--accent)' }}>
+              <span className="text-[12.5px] font-semibold" style={{ color: 'var(--sky)' }}>
                 {f.daily.precipitation_probability_max[i] != null
                   ? `${Math.round(f.daily.precipitation_probability_max[i] as number)}%`
                   : '--'}
@@ -1043,11 +1319,11 @@ function DailyList({
               <span className="bar" aria-hidden="true">
                 <i style={{ left: `${left}%`, width: `${width}%` }} />
               </span>
-              <span className="text-right text-sm font-bold whitespace-nowrap">
-                {formatTemp(lo, units)} <span style={{ color: 'var(--muted)', fontWeight: 500 }}>/</span>{' '}
+              <span className="whitespace-nowrap text-right text-sm font-bold">
+                {formatTemp(lo, units)} <span className="font-medium text-muted-foreground">/</span>{' '}
                 {formatTemp(hi, units)}
               </span>
-              <span style={{ color: 'var(--muted)' }}>
+              <span className="text-muted-foreground">
                 <ChevronIcon open={expanded} />
               </span>
             </button>
@@ -1055,7 +1331,7 @@ function DailyList({
               <div className="px-1 pb-4">
                 <p className="text-sm font-semibold">
                   {info.label}
-                  <span className="font-medium" style={{ color: 'var(--muted)' }}>
+                  <span className="font-medium text-muted-foreground">
                     {' '}
                     · feels like {formatTemp(f.daily.apparent_temperature_min[i], units)} to{' '}
                     {formatTemp(f.daily.apparent_temperature_max[i], units)} · wind{' '}
@@ -1074,14 +1350,12 @@ function DailyList({
                       const hInfo = weatherCodeInfo(f.hourly.weather_code[hi2], (f.hourly.is_day[hi2] ?? 1) === 1);
                       return (
                         <div key={t} className="hour">
-                          <div className="text-[11.5px] font-semibold" style={{ color: 'var(--muted)' }}>
-                            {hourLabel(t)}
-                          </div>
-                          <div className="my-1.5 flex justify-center" style={{ color: 'var(--accent)' }}>
+                          <div className="text-[11.5px] font-semibold text-muted-foreground">{hourLabel(t)}</div>
+                          <div className="my-1.5 flex justify-center" style={{ color: 'var(--sky)' }}>
                             <WeatherIcon kind={hInfo.icon} size={22} />
                           </div>
                           <div className="font-bold">{formatTemp(f.hourly.temperature_2m[hi2], units)}</div>
-                          <div className="text-[11.5px] font-semibold" style={{ color: 'var(--accent)' }}>
+                          <div className="text-[11.5px] font-semibold" style={{ color: 'var(--sky)' }}>
                             {f.hourly.precipitation_probability[hi2] != null
                               ? `${Math.round(f.hourly.precipitation_probability[hi2] as number)}%`
                               : '--'}
@@ -1102,10 +1376,7 @@ function DailyList({
 
 function Footer({ navigate }: { navigate: (path: string) => void }) {
   return (
-    <footer
-      className="mt-6 flex flex-wrap justify-between gap-3.5 text-[12.5px]"
-      style={{ color: 'var(--muted)' }}
-    >
+    <footer className="mt-6 flex flex-wrap justify-between gap-3.5 text-[12.5px] text-muted-foreground">
       <span>
         Data:{' '}
         <a href="https://open-meteo.com/" target="_blank" rel="noreferrer" className="underline">
@@ -1124,8 +1395,20 @@ function Footer({ navigate }: { navigate: (path: string) => void }) {
           OpenStreetMap
         </a>{' '}
         ·{' '}
+        <a href="https://openfreemap.org/" target="_blank" rel="noreferrer" className="underline">
+          OpenFreeMap
+        </a>{' '}
+        ·{' '}
+        <a href="https://mapterhorn.com/attribution" target="_blank" rel="noreferrer" className="underline">
+          Mapterhorn
+        </a>{' '}
+        ·{' '}
         <a href="https://www.esri.com/" target="_blank" rel="noreferrer" className="underline">
           Esri
+        </a>{' '}
+        ·{' '}
+        <a href="https://maplibre.org/" target="_blank" rel="noreferrer" className="underline">
+          MapLibre
         </a>
       </span>
       <span>Not for life-safety decisions. Check NWS for warnings.</span>
@@ -1158,7 +1441,7 @@ function Footer({ navigate }: { navigate: (path: string) => void }) {
 
 function PrivacyPage() {
   return (
-    <main className="prose-page card">
+    <main className="prose-page rounded-xl border bg-card p-5">
       <h1>Privacy</h1>
       <p>Last updated December 22, 2026.</p>
       <h2>The short version</h2>
@@ -1182,8 +1465,9 @@ function PrivacyPage() {
       <h2>Third-party data providers</h2>
       <p>
         Forecast and air-quality requests go to Open-Meteo, alerts to the National Weather Service (api.weather.gov),
-        radar tiles to RainViewer, and map tiles to Esri/OpenStreetMap. Each provider sees your IP address and the
-        coordinates you asked about, under their own privacy policies. We do not sell or share anything ourselves.
+        radar tiles to RainViewer, and map/terrain tiles to OpenFreeMap/OpenStreetMap, Mapterhorn, and Esri. Each
+        provider sees your IP address and the coordinates you asked about, under their own privacy policies. We do
+        not sell or share anything ourselves.
       </p>
       <h2>Offline cache</h2>
       <p>
@@ -1196,7 +1480,7 @@ function PrivacyPage() {
 
 function TermsPage() {
   return (
-    <main className="prose-page card">
+    <main className="prose-page rounded-xl border bg-card p-5">
       <h1>Terms</h1>
       <p>Last updated December 22, 2026.</p>
       <h2>Use of this site</h2>
@@ -1220,8 +1504,10 @@ function TermsPage() {
           Radar by <a href="https://www.rainviewer.com/">RainViewer</a>.
         </li>
         <li>
-          Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, tiles by{' '}
-          <a href="https://www.esri.com/">Esri</a>.
+          Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, basemap by{' '}
+          <a href="https://openfreemap.org/">OpenFreeMap</a> and <a href="https://www.esri.com/">Esri</a>, terrain by{' '}
+          <a href="https://mapterhorn.com/attribution">Mapterhorn</a>, rendered with{' '}
+          <a href="https://maplibre.org/">MapLibre GL JS</a>.
         </li>
       </ul>
       <h2>Changes</h2>

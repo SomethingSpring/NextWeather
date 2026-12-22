@@ -1,6 +1,6 @@
 # NextWeather - Feature Plan
 
-Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Repo: SomethingSpring/WeatherCenter (private, empty at check 2026-12-22). Radar in v1. Default location: geolocation first, Lakewood fallback. Domain/deploy not decided yet.
+Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Repo: SomethingSpring/WeatherCenter (private, empty at check 2026-12-22). Radar in v1. Default location: geolocation first, Lakewood fallback. Live 2026-12-22 at nextweather.lakewoodlodge.workers.dev; custom domain TBD.
 
 ## Stack (proposed, matches Caleb's other builds)
 - Vite / React / TypeScript / Tailwind / shadcn, Vadivam icons
@@ -68,3 +68,9 @@ Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Rep
 - Name NextWeather, repo SomethingSpring/WeatherCenter, radar v1,
   geolocation-first default (Caleb, 2026-12-22)
 - Still open: domain, deploy target/date
+
+## Shipped after v1 (2026-12-22)
+- shadcn dashboard-01 sidebar layout with selectable data views
+  (Overview/Hourly/10-Day/Radar/Conditions/Air Quality/Sun & Moon/Alerts)
+- 3D radar: MapLibre GL JS + OpenFreeMap (light) / Esri dark basemap +
+  Mapterhorn DEM terrain, RainViewer draped, 2D/3D toggle, lazy-loaded
