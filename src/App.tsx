@@ -1283,27 +1283,7 @@ function HourlyCard({ forecast: f, units }: { forecast: Forecast; units: Units }
   const { nowIdx, summaryHours } = useDerived(f, units);
   return (
     <SectionCard title="Hourly · next 24 hours">
-      <div className="hours">
-        {summaryHours.map((h, k) => {
-          const i = nowIdx + k;
-          const hi = weatherCodeInfo(h.weatherCode, (f.hourly.is_day[i] ?? 1) === 1);
-          return (
-            <div key={h.time} className={`hour ${k === 0 ? 'now' : ''}`}>
-              <div className="text-[11.5px] font-semibold text-muted-foreground">
-                {k === 0 ? 'Now' : hourLabel(h.time)}
-              </div>
-              <div className="my-1.5 flex justify-center" style={{ color: 'var(--sky)' }}>
-                <WeatherIcon kind={hi.icon} size={22} />
-              </div>
-              <div className="font-bold">{formatTemp(h.tempF, units)}</div>
-              <div className="text-[11.5px] font-semibold" style={{ color: 'var(--sky)' }}>
-                {h.precipProb != null ? `${Math.round(h.precipProb)}%` : '--'}
-              </div>
-            </div>
-          );
-        })}
-      </div>
-      <Suspense fallback={<Skeleton style={{ height: 220 }} />}>
+      <Suspense fallback={<Skeleton style={{ height: 260 }} />}>
         <HourlyChart
           units={units}
           hours={summaryHours.map((h, k) => ({
@@ -1557,25 +1537,20 @@ function DailyList({
                   </span>
                 </p>
                 {dayHours.length > 0 && (
-                  <div className="hours mt-3">
-                    {dayHours.map(({ t, i: hi2 }) => {
-                      const hInfo = weatherCodeInfo(f.hourly.weather_code[hi2], (f.hourly.is_day[hi2] ?? 1) === 1);
-                      return (
-                        <div key={t} className="hour">
-                          <div className="text-[11.5px] font-semibold text-muted-foreground">{hourLabel(t)}</div>
-                          <div className="my-1.5 flex justify-center" style={{ color: 'var(--sky)' }}>
-                            <WeatherIcon kind={hInfo.icon} size={22} />
-                          </div>
-                          <div className="font-bold">{formatTemp(f.hourly.temperature_2m[hi2], units)}</div>
-                          <div className="text-[11.5px] font-semibold" style={{ color: 'var(--sky)' }}>
-                            {f.hourly.precipitation_probability[hi2] != null
-                              ? `${Math.round(f.hourly.precipitation_probability[hi2] as number)}%`
-                              : '--'}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <Suspense fallback={<Skeleton style={{ height: 260 }} />}>
+                    <HourlyChart
+                      units={units}
+                      hours={dayHours.map(({ t, i: hi2 }) => ({
+                        time: t,
+                        label: hourLabel(t),
+                        tempF: f.hourly.temperature_2m[hi2],
+                        feelsF: f.hourly.apparent_temperature[hi2],
+                        precipProb: f.hourly.precipitation_probability[hi2],
+                        weatherCode: f.hourly.weather_code[hi2],
+                        isDay: (f.hourly.is_day[hi2] ?? 1) === 1,
+                      }))}
+                    />
+                  </Suspense>
                 )}
               </div>
             )}

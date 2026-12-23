@@ -210,23 +210,6 @@
   white-space: nowrap;
 }
 
-.hours {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding-bottom: 6px;
-  scrollbar-width: thin;
-}
-.hour {
-  flex: 0 0 62px;
-  text-align: center;
-  background: var(--secondary);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px 4px;
-}
-.hour.now { border-color: var(--sky); }
-
 .day-row {
   display: grid;
   grid-template-columns: 92px 30px 52px 1fr 64px 20px;
