@@ -12,6 +12,8 @@ import {
   hourLabel,
   isRainCode,
   isSnowCode,
+  longDateLabel,
+  moonLitPath,
   moonPhase,
   pressureTrend,
   snowfallToInches,
@@ -136,6 +138,19 @@ describe('moonPhase', () => {
     expect(m.name).toBe('Full moon');
     expect(m.illumination).toBeGreaterThan(0.9);
   });
+  it('next full/new moon land half a cycle apart', () => {
+    const m = moonPhase(new Date(Date.UTC(2000, 0, 6, 18, 14))); // new moon
+    expect(m.waxing).toBe(true);
+    const toFull = (m.nextFullMoon.getTime() - Date.UTC(2000, 0, 6, 18, 14)) / 86400000;
+    expect(toFull).toBeCloseTo(14.77, 1);
+    const toNew = (m.nextNewMoon.getTime() - Date.UTC(2000, 0, 6, 18, 14)) / 86400000;
+    expect(toNew).toBeCloseTo(29.53, 1);
+  });
+  it('lit path mirrors waxing/waning and quarters are straight', () => {
+    expect(moonLitPath(48, 48, 40, 0.25)).toContain('A 0.01 40'); // first quarter terminator
+    expect(moonLitPath(48, 48, 40, 0.1)).toContain('0 0 1 48 88'); // waxing right limb
+    expect(moonLitPath(48, 48, 40, 0.9)).toContain('0 0 0 48 88'); // waning left limb
+  });
   it('waxing gibbous before full', () => {
     // 2026-12-22: full moon was expected around Dec 23 per mockup seed data.
     const m = moonPhase(new Date(Date.UTC(2026, 11, 22, 19, 0)));
@@ -210,5 +225,12 @@ describe('summarizeNext24', () => {
 
   it('empty input is honest', () => {
     expect(summarizeNext24([])).toContain('unavailable');
+  });
+});
+
+describe('longDateLabel', () => {
+  it('full month name, day, year', () => {
+    expect(longDateLabel('1999-01-12')).toBe('January 12, 1999');
+    expect(longDateLabel('2026-12-23')).toBe('December 23, 2026');
   });
 });

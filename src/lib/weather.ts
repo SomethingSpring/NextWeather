@@ -181,6 +181,11 @@ export interface MoonInfo {
   name: string;
   illumination: number; // 0-1
   ageDays: number;
+  /** Fraction through the synodic cycle: 0 new, 0.5 full. */
+  fraction: number;
+  waxing: boolean;
+  nextFullMoon: Date;
+  nextNewMoon: Date;
 }
 
 const SYNODIC = 29.530588853;
@@ -202,7 +207,17 @@ export function moonPhase(date: Date): MoonInfo {
   else if (age < 23.99361) name = 'Last quarter';
   else if (age < 27.68493) name = 'Waning crescent';
   else name = 'New moon';
-  return { name, illumination, ageDays: age };
+  const dayMs = 86400000;
+  const toFull = (SYNODIC / 2 - age + SYNODIC) % SYNODIC;
+  return {
+    name,
+    illumination,
+    ageDays: age,
+    fraction,
+    waxing: fraction < 0.5,
+    nextFullMoon: new Date(date.getTime() + toFull * dayMs),
+    nextNewMoon: new Date(date.getTime() + (SYNODIC - age) * dayMs),
+  };
 }
 
 // --- Pressure trend ---
@@ -342,4 +357,30 @@ export function dateLabel(isoDate: string): { weekday: string; short: string } {
     weekday: d.toLocaleDateString('en-US', { weekday: 'short' }),
     short: d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
   };
+}
+
+/** "1999-01-12" -> "January 12, 1999". Noon parse avoids TZ day-shift. */
+export function longDateLabel(isoDate: string): string {
+  const d = new Date(`${isoDate.slice(0, 10)}T12:00:00`);
+  if (Number.isNaN(d.getTime())) return isoDate;
+  return d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
+/** SVG path for the lit part of the moon disc: outer limb semicircle
+ *  on the lit side plus the elliptical terminator. Waxing lights the
+ *  right limb, waning the left; terminator bulge flips at quarters. */
+export function moonLitPath(cx: number, cy: number, r: number, fraction: number): string {
+  const f = ((fraction % 1) + 1) % 1;
+  const rx = Math.max(0.01, r * Math.abs(Math.cos(2 * Math.PI * f)));
+  const top = `${cx} ${cy - r}`;
+  const bottom = `${cx} ${cy + r}`;
+  if (f < 0.5) {
+    // Waxing: right limb lit. Crescent terminator bulges right (sweep 0
+    // bottom->top), gibbous bulges left (sweep 1).
+    const sweep = f < 0.25 ? 0 : 1;
+    return `M ${top} A ${r} ${r} 0 0 1 ${bottom} A ${rx.toFixed(2)} ${r} 0 0 ${sweep} ${top} Z`;
+  }
+  // Waning: left limb lit, mirrored sweeps.
+  const sweep = f < 0.75 ? 0 : 1;
+  return `M ${top} A ${r} ${r} 0 0 0 ${bottom} A ${rx.toFixed(2)} ${r} 0 0 ${sweep} ${top} Z`;
 }

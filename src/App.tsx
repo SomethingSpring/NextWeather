@@ -38,6 +38,7 @@ import {
 import {
   aqiInfo,
   dateLabel,
+  longDateLabel,
   daylightLabel,
   formatPrecip,
   formatPressure,
@@ -45,6 +46,7 @@ import {
   formatVisibility,
   formatWind,
   hourLabel,
+  moonLitPath,
   moonPhase,
   pressureTrend,
   snowfallToInches,
@@ -1073,7 +1075,7 @@ function Views(props: ViewProps) {
   );
   const air = <AirQualityCard aqi={props.aqi} />;
   const sun = <SunCard forecast={f} />;
-  const moon = <MoonCard />;
+  const moon = <MoonCard forecast={f} />;
 
   switch (view) {
     case 'hourly':
@@ -1437,21 +1439,52 @@ function SunCard({ forecast: f }: { forecast: Forecast }) {
   );
 }
 
-function MoonCard() {
+function MoonCard({ forecast: f }: { forecast: Forecast }) {
   const moon = moonPhase(new Date());
   const illum = Math.round(moon.illumination * 100);
+  const moonrise = f.daily.moonrise?.[0] ?? null;
+  const moonset = f.daily.moonset?.[0] ?? null;
+  const longDate = (d: Date) =>
+    d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
   return (
     <SectionCard title="Moon">
       <div className="flex items-center gap-4">
-        <svg viewBox="0 0 64 64" width={64} height={64} aria-hidden="true">
-          <circle cx={32} cy={32} r={26} fill="var(--secondary)" stroke="var(--border)" />
-          <circle cx={32} cy={32} r={26} fill="#fbbf24" opacity={moon.illumination} />
-          <circle cx={32 + (moon.ageDays < 14.77 ? -1 : 1) * 26 * (1 - moon.illumination)} cy={32} r={24} fill="var(--card)" opacity={0.85} />
+        <svg viewBox="0 0 96 96" width={96} height={96} role="img" aria-label={`${moon.name}, ${illum}% illuminated`}>
+          <defs>
+            <radialGradient id="nwMoonLit" cx="38%" cy="34%" r="80%">
+              <stop offset="0%" stopColor="#fef9c3" />
+              <stop offset="70%" stopColor="#fde68a" />
+              <stop offset="100%" stopColor="#f59e0b" />
+            </radialGradient>
+            <clipPath id="nwMoonClip">
+              <path d={moonLitPath(48, 48, 40, moon.fraction)} />
+            </clipPath>
+          </defs>
+          <circle cx={48} cy={48} r={40} fill="var(--secondary)" stroke="var(--border)" />
+          <path d={moonLitPath(48, 48, 40, moon.fraction)} fill="url(#nwMoonLit)" />
+          <g clipPath="url(#nwMoonClip)" fill="#d97706" opacity={0.18}>
+            <circle cx={36} cy={34} r={7} />
+            <circle cx={58} cy={52} r={9} />
+            <circle cx={42} cy={64} r={5} />
+            <circle cx={64} cy={30} r={4} />
+          </g>
+          <circle cx={48} cy={48} r={40} fill="none" stroke="var(--border)" />
         </svg>
-        <div>
+        <div className="min-w-0">
           <div className="text-[20px] font-bold">{moon.name}</div>
-          <div className="text-[13.5px] text-muted-foreground">{illum}% illuminated</div>
+          <div className="text-[13.5px] text-muted-foreground">
+            {illum}% illuminated · {moon.waxing ? 'Waxing' : 'Waning'}
+          </div>
+          <div className="text-[13.5px] text-muted-foreground">
+            Moon age {moon.ageDays.toFixed(1)} days
+          </div>
         </div>
+      </div>
+      <div className="mt-3 grid grid-cols-2 gap-2.5">
+        <Detail k="Moonrise" v={moonrise ? timeLabel(moonrise) : '--'} s={moonrise ? 'today' : 'no moonrise today'} />
+        <Detail k="Moonset" v={moonset ? timeLabel(moonset) : '--'} s={moonset ? 'today' : 'no moonset today'} />
+        <Detail k="Next full moon" v={longDate(moon.nextFullMoon)} s="approximate" />
+        <Detail k="Next new moon" v={longDate(moon.nextNewMoon)} s="approximate" />
       </div>
     </SectionCard>
   );
@@ -1811,7 +1844,7 @@ function HistoryView({ place, units }: { place: Place; units: Units }) {
         ))}
         {data && (
           <span className="text-xs text-muted-foreground">
-            {data.range.start} to {data.range.end}
+            {longDateLabel(data.range.start)} to {longDateLabel(data.range.end)}
             {data.location.timezone ? ` · ${data.location.timezone}` : ''}
           </span>
         )}
@@ -1834,12 +1867,12 @@ function HistoryView({ place, units }: { place: Place; units: Units }) {
             <Detail
               k="Record high"
               v={data.stats.recordHigh ? formatTemp(data.stats.recordHigh.value, units) : '--'}
-              s={data.stats.recordHigh?.date ?? ''}
+              s={data.stats.recordHigh ? longDateLabel(data.stats.recordHigh.date) : ''}
             />
             <Detail
               k="Record low"
               v={data.stats.recordLow ? formatTemp(data.stats.recordLow.value, units) : '--'}
-              s={data.stats.recordLow?.date ?? ''}
+              s={data.stats.recordLow ? longDateLabel(data.stats.recordLow.date) : ''}
             />
             <Detail
               k="Average high / low"
