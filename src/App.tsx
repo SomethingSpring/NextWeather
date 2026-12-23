@@ -806,24 +806,27 @@ function AlertDetailSheet({
   onClose: () => void;
 }) {
   const [showRaw, setShowRaw] = useState(false);
-  const [aiSummary, setAiSummary] = useState<string | null>(null);
-  const [aiLoading, setAiLoading] = useState(false);
+  // Keyed by alert id so a previous alert's summary can never render
+  // for a newly selected alert, even for one frame before effects run.
+  const [aiState, setAiState] = useState<{ id: string; summary: string | null; loading: boolean } | null>(null);
   // null = auto: collapsed while the AI summary loads/is shown, expanded
   // if it fails so parsed safety detail is never hidden without a summary.
   const [detailsOpen, setDetailsOpen] = useState<boolean | null>(null);
   const alertId = alert?.id;
+  const aiSummary = aiState && aiState.id === alertId ? aiState.summary : null;
+  const aiLoading = Boolean(alertId) && (!aiState || aiState.id !== alertId || aiState.loading);
   useEffect(() => {
-    setAiSummary(null);
     setDetailsOpen(null);
     setShowRaw(false);
     if (!alertId) return;
     const ctrl = new AbortController();
-    setAiLoading(true);
+    setAiState({ id: alertId, summary: null, loading: true });
     fetchAlertSummary(alertId, source, place, ctrl.signal)
-      .then((s) => setAiSummary(s))
-      .catch(() => setAiSummary(null))
-      .finally(() => {
-        if (!ctrl.signal.aborted) setAiLoading(false);
+      .then((s) => {
+        if (!ctrl.signal.aborted) setAiState({ id: alertId, summary: s, loading: false });
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setAiState({ id: alertId, summary: null, loading: false });
       });
     return () => ctrl.abort();
     // place/source are stable for a given alert list
@@ -855,10 +858,13 @@ function AlertDetailSheet({
               {(aiLoading || aiSummary) && (
                 <div className="rounded-lg border border-border bg-muted/40 p-3" style={{ minHeight: 76 }}>
                   {aiLoading && !aiSummary ? (
-                    <div className="space-y-2" aria-label="Loading AI summary">
-                      <Skeleton style={{ height: 14, width: '92%' }} />
-                      <Skeleton style={{ height: 14, width: '78%' }} />
-                      <Skeleton style={{ height: 14, width: '55%' }} />
+                    <div className="flex gap-2" aria-label="Loading AI summary" aria-busy="true">
+                      <Sparkles className="mt-0.5 size-4 shrink-0" style={{ color: 'var(--sky)' }} />
+                      <div className="min-w-0 flex-1 space-y-2">
+                        <Skeleton className="bg-foreground/15" style={{ height: 14, width: '92%' }} />
+                        <Skeleton className="bg-foreground/15" style={{ height: 14, width: '78%' }} />
+                        <Skeleton className="bg-foreground/15" style={{ height: 14, width: '55%' }} />
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -961,6 +967,7 @@ function AlertDetailSheet({
  *  Requests dedupe in fetchAlertSummary, so banner/Alerts/detail share. */
 function useAlertSummaries(alerts: ParsedAlert[], source: AlertsSource, place: Place) {
   const [summaries, setSummaries] = useState<Record<string, string>>({});
+  const [resolved, setResolved] = useState<ReadonlySet<string>>(new Set());
   const ids = alerts.map((a) => a.id).join('|');
   useEffect(() => {
     if (!ids) return;
@@ -977,6 +984,14 @@ function useAlertSummaries(alerts: ParsedAlert[], source: AlertsSource, place: P
           })
           .catch(() => {})
           .finally(() => {
+            if (!cancelled) {
+              setResolved((prev) => {
+                if (prev.has(alertId)) return prev;
+                const next = new Set(prev);
+                next.add(alertId);
+                return next;
+              });
+            }
             active -= 1;
             pump();
           });
@@ -989,7 +1004,11 @@ function useAlertSummaries(alerts: ParsedAlert[], source: AlertsSource, place: P
     // place/source are stable for a given alert list
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ids]);
-  return summaries;
+  // Pending is derived during render: a newly switched-to location's
+  // alert ids are unresolved immediately, so taglines show a skeleton
+  // instead of any previous location's text.
+  const pending = new Set(alerts.filter((a) => !summaries[a.id] && !resolved.has(a.id)).map((a) => a.id));
+  return { summaries, pending };
 }
 
 function AlertsBanner({
@@ -1014,7 +1033,7 @@ function AlertsBanner({
     () => (alerts ? parseAlerts(alerts, timezone) : []),
     [alerts, timezone],
   );
-  const aiSummaries = useAlertSummaries(parsed, source, place);
+  const { summaries: aiSummaries, pending: aiPending } = useAlertSummaries(parsed, source, place);
   if (loading) return <Skeleton style={{ height: 44, marginBottom: 14 }} />;
 
   if (unavailable || alerts === null) {
@@ -1096,6 +1115,14 @@ function AlertsBanner({
                     aria-label="AI summary"
                   />
                   {aiSummaries[a.id]}
+                </span>
+              ) : aiPending.has(a.id) ? (
+                <span className="mt-1 flex gap-1.5" aria-label="Loading AI summary" aria-busy="true">
+                  <Sparkles className="mt-0.5 size-3.5 shrink-0" style={{ color: 'var(--sky)' }} />
+                  <span className="min-w-0 flex-1 space-y-1.5">
+                    <Skeleton className="bg-foreground/15" style={{ height: 12, width: '94%' }} />
+                    <Skeleton className="bg-foreground/15" style={{ height: 12, width: '72%' }} />
+                  </span>
                 </span>
               ) : (
                 a.whatLine && (
@@ -1402,7 +1429,7 @@ function HeroCard({ place, forecast: f, units, stale, loading, fetchedAt }: View
   const info = weatherCodeInfo(cur.weather_code, cur.is_day === 1);
   const today = dateLabel(f.daily.time[0]);
   const { summary } = useDerived(f, units);
-  const aiSummary = useAiSummary(place);
+  const { summary: aiSummary, loading: aiLoading } = useAiSummary(place);
   const tzAbbr = useMemo(() => {
     try {
       const parts = new Intl.DateTimeFormat('en-US', { timeZone: f.timezone, timeZoneName: 'short' }).formatToParts(
@@ -1452,14 +1479,28 @@ function HeroCard({ place, forecast: f, units, stale, loading, fetchedAt }: View
             <WeatherIcon kind={info.icon} size={110} strokeWidth={1.3} />
           </div>
         </div>
-        <div className="mt-3.5 flex gap-2 rounded-xl border bg-secondary px-3.5 py-3 text-sm">
+        <div
+          className="mt-3.5 flex gap-2 rounded-xl border bg-secondary px-3.5 py-3 text-sm"
+          style={{ minHeight: 78 }}
+          aria-busy={aiLoading}
+        >
           <Sparkles className="mt-0.5 size-4 shrink-0" style={{ color: 'var(--sky)' }} />
-          <div>
-            <b style={{ color: 'var(--sky)' }}>Next 24 hours:</b> {aiSummary ?? summary}
-            {aiSummary && (
-              <div className="mt-1 text-[12px] text-muted-foreground">
-                AI summary, can make mistakes; check NWS for warnings.
-              </div>
+          <div className="min-w-0 flex-1">
+            <b style={{ color: 'var(--sky)' }}>Next 24 hours:</b>{' '}
+            {aiLoading ? (
+              <span className="mt-1 block space-y-2" aria-label="Loading AI summary">
+                <Skeleton className="bg-foreground/15" style={{ height: 14, width: '96%' }} />
+                <Skeleton className="bg-foreground/15" style={{ height: 14, width: '64%' }} />
+              </span>
+            ) : (
+              <>
+                {aiSummary ?? summary}
+                {aiSummary && (
+                  <div className="mt-1 text-[12px] text-muted-foreground">
+                    AI summary, can make mistakes; check NWS for warnings.
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -2083,33 +2124,48 @@ function TermsPage() {
   );
 }
 
-// AI summary folded into the hero box: rule-based text shows immediately,
-// Granite summary replaces it in place when loaded; failure keeps rule-based.
+// AI summary folded into the hero box. State is keyed by location so
+// switching locations swaps to a skeleton immediately and a previous
+// location's summary can never render for the new one; failure falls
+// back to the rule-based text for the new location.
 const aiSummaryCache = new Map<string, string | null>();
-function useAiSummary(place: Place): string | null {
+function useAiSummary(place: Place): { summary: string | null; loading: boolean } {
   const key = `${place.lat},${place.lon}`;
-  const [summary, setSummary] = useState<string | null>(() => aiSummaryCache.get(key) ?? null);
+  const [state, setState] = useState<{ key: string; summary: string | null; loading: boolean }>(() =>
+    aiSummaryCache.has(key)
+      ? { key, summary: aiSummaryCache.get(key) ?? null, loading: false }
+      : { key, summary: null, loading: true },
+  );
   useEffect(() => {
     if (aiSummaryCache.has(key)) {
-      setSummary(aiSummaryCache.get(key) ?? null);
+      setState({ key, summary: aiSummaryCache.get(key) ?? null, loading: false });
       return;
     }
     let cancelled = false;
+    setState({ key, summary: null, loading: true });
     const q = new URLSearchParams({ lat: String(place.lat), lon: String(place.lon), name: chipLabel(place) });
     fetch(`/api/summary?${q}`)
       .then((r) => r.json())
       .then((data: { summary?: string | null }) => {
         aiSummaryCache.set(key, data.summary ?? null);
-        if (!cancelled) setSummary(data.summary ?? null);
+        if (!cancelled) setState({ key, summary: data.summary ?? null, loading: false });
       })
       .catch(() => {
         aiSummaryCache.set(key, null);
+        if (!cancelled) setState({ key, summary: null, loading: false });
       });
     return () => {
       cancelled = true;
     };
   }, [key, place]);
-  return summary;
+  // Derived during render: on location switch the stored key no longer
+  // matches, so loading is true on the very first frame.
+  if (state.key !== key) {
+    return aiSummaryCache.has(key)
+      ? { summary: aiSummaryCache.get(key) ?? null, loading: false }
+      : { summary: null, loading: true };
+  }
+  return { summary: state.summary, loading: state.loading };
 }
 
 interface HistoryResponse {
