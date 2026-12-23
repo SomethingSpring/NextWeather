@@ -22,6 +22,9 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 
 maplibregl.setWorkerUrl(workerUrl);
+// All radar frames preload as hidden layers; allow more parallel tile
+// requests so the full loop is cached before playback reaches it.
+maplibregl.setMaxParallelImageRequests(32);
 import { fetchRadarFrames, type Place, type RadarFrames } from '../lib/api';
 import { Button } from '@/components/ui/button';
 
@@ -132,11 +135,19 @@ export default function Radar({ place, theme, timezone, full }: Props) {
     };
   }, []);
 
-  // Playback.
+  // Playback. Hold the current frame until the next frame's tiles are
+  // loaded instead of advancing into a blank/flashing frame.
   useEffect(() => {
     if (!playing || !frames) return;
     const id = window.setInterval(() => {
-      setFrameIdx((i) => (i + 1) % frames.frames.length);
+      setFrameIdx((i) => {
+        const next = (i + 1) % frames.frames.length;
+        const map = mapRef.current?.getMap();
+        if (map && map.getSource(`radar-${next}`) && !map.isSourceLoaded(`radar-${next}`)) {
+          return i;
+        }
+        return next;
+      });
     }, 700);
     return () => window.clearInterval(id);
   }, [playing, frames]);
@@ -145,12 +156,14 @@ export default function Radar({ place, theme, timezone, full }: Props) {
     frames && frames.frames.length > 0
       ? frames.frames[Math.min(frameIdx, frames.frames.length - 1)]
       : null;
-  const radarTiles =
-    frames && frame
-      ? [
-          `${frames.host}${frame.path}/${frames.tileSize}/{z}/{x}/{y}/${frames.colorScheme}/1_1.png`,
-        ]
-      : null;
+  // Every frame stays mounted as its own Source/Layer (see render):
+  // swapping one source's tiles per frame forced a full tile refetch
+  // and a blank flash between frames. Mounted hidden layers preload
+  // their tiles, and playback only crossfades raster-opacity.
+  const radarTileUrl = (path: string) =>
+    frames
+      ? `${frames.host}${path}/${frames.tileSize}/{z}/{x}/{y}/${frames.colorScheme}/1_1.png`
+      : '';
   const frameClock = frame
     ? new Date(frame.time * 1000).toLocaleTimeString('en-US', {
         hour: 'numeric',
@@ -210,7 +223,7 @@ export default function Radar({ place, theme, timezone, full }: Props) {
           onError={(e) => {
             // LibreWXR tile failure: fall back to RainViewer once.
             const err = e as unknown as { sourceId?: string };
-            if (err.sourceId === 'radar' && framesRef.current?.source === 'librewxr') {
+            if (err.sourceId?.startsWith('radar') && framesRef.current?.source === 'librewxr') {
               framesRef.current = null;
               fetchRadarFrames(undefined, true)
                 .then((data) => {
@@ -243,27 +256,34 @@ export default function Radar({ place, theme, timezone, full }: Props) {
               paint={{ 'hillshade-exaggeration': 0.5 }}
             />
           </Source>
-          {radarTiles && (
+          {frames?.frames.map((f, i) => (
             <Source
-              id="radar"
+              key={`${frames.source}-${f.path}`}
+              id={`radar-${i}`}
               type="raster"
-              tiles={radarTiles}
-              tileSize={frames?.tileSize ?? 512}
-              maxzoom={frames?.maxZoom ?? 12}
+              tiles={[radarTileUrl(f.path)]}
+              tileSize={frames.tileSize}
+              maxzoom={frames.maxZoom}
               attribution={
-                frames?.source === 'rainviewer'
-                  ? 'Weather data by <a href="https://www.rainviewer.com/">RainViewer</a>'
-                  : 'Radar by <a href="https://librewxr.net/">LibreWXR</a> (CC BY 4.0)'
+                i === 0
+                  ? frames.source === 'rainviewer'
+                    ? 'Weather data by <a href="https://www.rainviewer.com/">RainViewer</a>'
+                    : 'Radar by <a href="https://librewxr.net/">LibreWXR</a> (CC BY 4.0)'
+                  : undefined
               }
             >
               <Layer
-                id="radar"
+                id={`radar-${i}`}
                 type="raster"
                 beforeId={beforeId}
-                paint={{ 'raster-opacity': 0.65, 'raster-fade-duration': 0 }}
+                paint={{
+                  'raster-opacity': i === frameIdx ? 0.65 : 0,
+                  'raster-opacity-transition': { duration: 250, delay: 0 },
+                  'raster-fade-duration': 0,
+                }}
               />
             </Source>
-          )}
+          ))}
           <Marker longitude={place.lon} latitude={place.lat}>
             <div className="nw-marker" />
           </Marker>

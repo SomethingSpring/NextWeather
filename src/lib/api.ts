@@ -207,21 +207,34 @@ export async function fetchAlerts(
 }
 
 /** Granite summary for one alert. Worker fetches the alert server-side
- *  by id and D1-caches; null means fall back to parsed sections. */
-export async function fetchAlertSummary(
+ *  by id and D1-caches; null means fall back to parsed sections.
+ *  In-flight/resolved requests are deduped per alert for the session so
+ *  banner, Alerts view, and detail sheet share one request. */
+const alertSummaryCache = new Map<string, Promise<string | null>>();
+export function fetchAlertSummary(
   alertId: string,
   source: AlertsSource,
   place: Place,
-  signal?: AbortSignal,
+  _signal?: AbortSignal,
 ): Promise<string | null> {
-  const params = new URLSearchParams({
-    id: alertId,
-    source: source === 'metoffice' ? 'metoffice' : 'nws',
-    lat: String(place.lat),
-    lon: String(place.lon),
-  });
-  const raw = await getJson<{ summary?: string | null }>(`/api/alert-summary?${params}`, signal);
-  return raw.summary ?? null;
+  const key = `${source}:${alertId}`;
+  let cached = alertSummaryCache.get(key);
+  if (!cached) {
+    const params = new URLSearchParams({
+      id: alertId,
+      source: source === 'metoffice' ? 'metoffice' : 'nws',
+      lat: String(place.lat),
+      lon: String(place.lon),
+    });
+    cached = getJson<{ summary?: string | null }>(`/api/alert-summary?${params}`)
+      .then((raw) => raw.summary ?? null)
+      .catch((err) => {
+        alertSummaryCache.delete(key);
+        throw err;
+      });
+    alertSummaryCache.set(key, cached);
+  }
+  return cached;
 }
 
 interface GeocodeResult {

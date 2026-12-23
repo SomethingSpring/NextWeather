@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom';
 import {
   CalendarDays,
   ChartArea,
+  ChevronDown,
   Sparkles,
   Clock,
   Gauge,
@@ -69,6 +70,7 @@ import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { parseAlerts, type ParsedAlert } from './lib/alerts';
 import {
   Sidebar,
@@ -806,9 +808,14 @@ function AlertDetailSheet({
   const [showRaw, setShowRaw] = useState(false);
   const [aiSummary, setAiSummary] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
+  // null = auto: collapsed while the AI summary loads/is shown, expanded
+  // if it fails so parsed safety detail is never hidden without a summary.
+  const [detailsOpen, setDetailsOpen] = useState<boolean | null>(null);
   const alertId = alert?.id;
   useEffect(() => {
     setAiSummary(null);
+    setDetailsOpen(null);
+    setShowRaw(false);
     if (!alertId) return;
     const ctrl = new AbortController();
     setAiLoading(true);
@@ -879,17 +886,6 @@ function AlertDetailSheet({
                   ))}
                 </div>
               )}
-              {alert.sections.map((s) => (
-                <div key={s.label}>
-                  <div className="nw-label" style={{ marginBottom: 4 }}>
-                    {s.label}
-                  </div>
-                  <p className="text-muted-foreground">
-                    {s.text}
-                    {s.truncated ? '…' : ''}
-                  </p>
-                </div>
-              ))}
               {alert.instruction && (
                 <div className="rounded-lg border border-border bg-muted/40 p-3">
                   <div className="nw-label" style={{ marginBottom: 4 }}>
@@ -898,22 +894,54 @@ function AlertDetailSheet({
                   <p>{alert.instruction}</p>
                 </div>
               )}
-              <button
-                type="button"
-                className="text-[12.5px] underline"
-                onClick={() => setShowRaw((v) => !v)}
+              <Collapsible
+                open={detailsOpen ?? (aiLoading || aiSummary ? false : true)}
+                onOpenChange={setDetailsOpen}
               >
-                {showRaw
-                  ? `Hide full ${source === 'metoffice' ? 'Met Office' : 'NWS'} text`
-                  : `Full ${source === 'metoffice' ? 'Met Office' : 'NWS'} text`}
-              </button>
-              {showRaw && (
-                <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-border p-3 text-[11.5px] text-muted-foreground">
-                  {[alert.raw.headline, alert.raw.description, alert.raw.instruction]
-                    .filter(Boolean)
-                    .join('\n\n')}
-                </pre>
-              )}
+                <CollapsibleTrigger asChild>
+                  <button
+                    type="button"
+                    className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-border px-3 py-2 text-left"
+                    aria-label="Toggle alert details"
+                  >
+                    <span className="nw-label">Details</span>
+                    <ChevronDown
+                      className={`size-4 shrink-0 text-muted-foreground transition-transform ${
+                        (detailsOpen ?? (aiLoading || aiSummary ? false : true)) ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                </CollapsibleTrigger>
+                <CollapsibleContent className="space-y-4 pt-4">
+                  {alert.sections.map((s) => (
+                    <div key={s.label}>
+                      <div className="nw-label" style={{ marginBottom: 4 }}>
+                        {s.label}
+                      </div>
+                      <p className="text-muted-foreground">
+                        {s.text}
+                        {s.truncated ? '…' : ''}
+                      </p>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className="text-[12.5px] underline"
+                    onClick={() => setShowRaw((v) => !v)}
+                  >
+                    {showRaw
+                      ? `Hide full ${source === 'metoffice' ? 'Met Office' : 'NWS'} text`
+                      : `Full ${source === 'metoffice' ? 'Met Office' : 'NWS'} text`}
+                  </button>
+                  {showRaw && (
+                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-border p-3 text-[11.5px] text-muted-foreground">
+                      {[alert.raw.headline, alert.raw.description, alert.raw.instruction]
+                        .filter(Boolean)
+                        .join('\n\n')}
+                    </pre>
+                  )}
+                </CollapsibleContent>
+              </Collapsible>
               <p className="text-[12px] text-muted-foreground">
                 Issued by {alert.senderName}. Not for life-safety decisions; check{' '}
                 <a href="https://www.weather.gov/" target="_blank" rel="noreferrer" className="underline">
@@ -927,6 +955,41 @@ function AlertDetailSheet({
       </SheetContent>
     </Sheet>
   );
+}
+
+/** AI summaries for the visible alerts, max 3 requests in flight.
+ *  Requests dedupe in fetchAlertSummary, so banner/Alerts/detail share. */
+function useAlertSummaries(alerts: ParsedAlert[], source: AlertsSource, place: Place) {
+  const [summaries, setSummaries] = useState<Record<string, string>>({});
+  const ids = alerts.map((a) => a.id).join('|');
+  useEffect(() => {
+    if (!ids) return;
+    let cancelled = false;
+    const queue = ids.split('|');
+    let active = 0;
+    const pump = () => {
+      while (!cancelled && active < 3 && queue.length > 0) {
+        const alertId = queue.shift()!;
+        active += 1;
+        fetchAlertSummary(alertId, source, place)
+          .then((s) => {
+            if (!cancelled && s) setSummaries((prev) => ({ ...prev, [alertId]: s }));
+          })
+          .catch(() => {})
+          .finally(() => {
+            active -= 1;
+            pump();
+          });
+      }
+    };
+    pump();
+    return () => {
+      cancelled = true;
+    };
+    // place/source are stable for a given alert list
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ids]);
+  return summaries;
 }
 
 function AlertsBanner({
@@ -951,6 +1014,7 @@ function AlertsBanner({
     () => (alerts ? parseAlerts(alerts, timezone) : []),
     [alerts, timezone],
   );
+  const aiSummaries = useAlertSummaries(parsed, source, place);
   if (loading) return <Skeleton style={{ height: 44, marginBottom: 14 }} />;
 
   if (unavailable || alerts === null) {
@@ -1024,8 +1088,19 @@ function AlertsBanner({
                 <b>{a.event}</b>
                 {a.summaryLine.slice(a.event.length)}
               </span>
-              {a.whatLine && (
-                <span className="mt-0.5 line-clamp-2 block text-[12.5px]">{a.whatLine}</span>
+              {aiSummaries[a.id] ? (
+                <span className="mt-0.5 line-clamp-3 block text-[12.5px]">
+                  <Sparkles
+                    className="mr-1 inline size-3.5 align-[-2px]"
+                    style={{ color: 'var(--sky)' }}
+                    aria-label="AI summary"
+                  />
+                  {aiSummaries[a.id]}
+                </span>
+              ) : (
+                a.whatLine && (
+                  <span className="mt-0.5 line-clamp-2 block text-[12.5px]">{a.whatLine}</span>
+                )
               )}
             </button>
             {detailed && (
