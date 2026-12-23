@@ -59,6 +59,7 @@ import {
   type Units,
 } from './lib/weather';
 import { AlertIcon, CheckIcon, ChevronIcon, LogoIcon, WeatherIcon } from './components/icons';
+import type { PollenDay } from './lib/pollen';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
@@ -90,6 +91,7 @@ import {
 const Radar = lazy(() => import('./components/Radar'));
 const HistoryChart = lazy(() => import('./components/HistoryChart'));
 const HourlyChart = lazy(() => import('./components/HourlyChart'));
+const AqiChart = lazy(() => import('./components/AqiChart'));
 
 type ThemePref = 'dark' | 'light' | 'system';
 type View = 'overview' | 'hourly' | 'daily' | 'radar' | 'conditions' | 'air' | 'sunmoon' | 'alerts' | 'history';
@@ -1074,6 +1076,7 @@ function Views(props: ViewProps) {
     </SectionCard>
   );
   const air = <AirQualityCard aqi={props.aqi} />;
+  const pollen = <PollenCard place={place} aqi={props.aqi} />;
   const sun = <SunCard forecast={f} />;
   const moon = <MoonCard forecast={f} />;
 
@@ -1110,7 +1113,22 @@ function Views(props: ViewProps) {
       return (
         <main className="grid gap-3.5">
           {hero}
-          {air}
+          <div className="grid gap-3.5 md:grid-cols-2">
+            {air}
+            {pollen}
+          </div>
+          {props.aqi && props.aqi.hourlyAqi.length > 1 && (
+            <SectionCard title="US AQI · next 24 hours">
+              <Suspense fallback={<Skeleton style={{ height: 180 }} />}>
+                <AqiChart
+                  points={props.aqi.hourlyAqi.map((p, i) => ({
+                    label: i === 0 ? 'Now' : hourLabel(p.time),
+                    aqi: p.aqi,
+                  }))}
+                />
+              </Suspense>
+            </SectionCard>
+          )}
           {conditions}
         </main>
       );
@@ -1367,6 +1385,12 @@ function Detail({ k, v, s }: { k: string; v: string; s: string }) {
 function AirQualityCard({ aqi }: { aqi: AirQuality | null }) {
   const info = aqiInfo(aqi?.usAqi);
   const pos = aqi?.usAqi != null ? Math.min(100, (aqi.usAqi / 300) * 100) : 0;
+  const extras: Array<{ k: string; v: string }> = [];
+  if (aqi?.dust != null) extras.push({ k: 'Dust', v: `${aqi.dust.toFixed(1)} µg/m³` });
+  if (aqi?.aerosolOpticalDepth != null)
+    extras.push({ k: 'Aerosol optical depth', v: aqi.aerosolOpticalDepth.toFixed(2) });
+  if (aqi?.uvIndex != null) extras.push({ k: 'UV index', v: `${aqi.uvIndex.toFixed(1)} · ${uvLabel(aqi.uvIndex)}` });
+  if (aqi?.ammonia != null) extras.push({ k: 'Ammonia (NH₃)', v: `${aqi.ammonia.toFixed(1)} µg/m³` });
   return (
     <SectionCard title="Air quality">
       {aqi?.usAqi == null ? (
@@ -1381,16 +1405,162 @@ function AirQualityCard({ aqi }: { aqi: AirQuality | null }) {
               <b>{info.label}</b>
               <div className="text-[13.5px] text-muted-foreground">
                 US AQI
-                {aqi.pm25 != null ? ` · PM2.5 ${aqi.pm25.toFixed(1)} µg/m³` : ''}
-                {aqi.ozone != null ? ` · ozone ${Math.round(aqi.ozone)} µg/m³` : ''}
-                <br />
-                {aqi.pollen != null ? `Pollen ${aqi.pollen.toFixed(0)} grains/m³` : 'Pollen data not available here'}
+                {aqi.europeanAqi != null ? ` · European AQI ${Math.round(aqi.europeanAqi)}` : ''}
               </div>
             </div>
           </div>
           <div className="meter" aria-hidden="true">
             <i style={{ left: `${pos}%` }} />
           </div>
+          {aqi.pollutants.length > 0 && (
+            <div className="mt-3 grid gap-2">
+              {aqi.pollutants.map((p) => {
+                const pInfo = aqiInfo(p.aqi);
+                return (
+                  <div key={p.key} className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1 text-[13px]">
+                    <span className="font-semibold">{p.label}</span>
+                    <span className="text-muted-foreground">
+                      {p.concentration != null ? `${p.concentration.toFixed(p.concentration < 10 ? 1 : 0)} µg/m³` : ''}
+                      {p.aqi != null ? (
+                        <>
+                          {' · AQI '}
+                          <b style={{ color: pInfo.color }}>{Math.round(p.aqi)}</b>
+                        </>
+                      ) : null}
+                    </span>
+                    <span className="col-span-2 h-1.5 overflow-hidden rounded-full bg-secondary" aria-hidden="true">
+                      <span
+                        className="block h-full rounded-full"
+                        style={{
+                          width: `${Math.min(100, ((p.aqi ?? 0) / 300) * 100)}%`,
+                          background: pInfo.color,
+                        }}
+                      />
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {extras.length > 0 && (
+            <div className="mt-3 grid grid-cols-2 gap-2.5">
+              {extras.map((e) => (
+                <Detail key={e.k} k={e.k} v={e.v} s="" />
+              ))}
+            </div>
+          )}
+          <p className="mt-2 text-[12px] text-muted-foreground">Source: Open-Meteo CAMS</p>
+        </>
+      )}
+    </SectionCard>
+  );
+}
+
+interface PollenResponse {
+  available: boolean;
+  reason?: string;
+  source?: string;
+  days?: PollenDay[];
+  topSpecies?: Array<{ name: string; risk: string; countMean: number | null }>;
+}
+
+function riskColor(risk: string): string {
+  switch (risk.toLowerCase()) {
+    case 'very high':
+      return '#ef4444';
+    case 'high':
+      return '#f97316';
+    case 'moderate':
+      return '#f59e0b';
+    case 'low':
+      return '#22c55e';
+    default:
+      return 'var(--muted-foreground)';
+  }
+}
+
+function RiskChip({ label, risk }: { label: string; risk: string }) {
+  const color = riskColor(risk);
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-semibold"
+      style={{ borderColor: color, color }}
+    >
+      <span className="h-2 w-2 rounded-full" style={{ background: color }} aria-hidden="true" />
+      {label}: {risk}
+    </span>
+  );
+}
+
+function PollenCard({ place, aqi }: { place: Place; aqi: AirQuality | null }) {
+  const [data, setData] = useState<PollenResponse | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setData(null);
+    const q = new URLSearchParams({ lat: String(place.lat), lon: String(place.lon), name: chipLabel(place) });
+    fetch(`/api/pollen?${q}`)
+      .then((r) => r.json() as Promise<PollenResponse>)
+      .then((body) => {
+        if (!cancelled) setData(body);
+      })
+      .catch(() => {
+        if (!cancelled) setData({ available: false, reason: 'upstream' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [place]);
+
+  return (
+    <SectionCard title="Pollen">
+      {!data && <Skeleton style={{ height: 120 }} />}
+      {data && !data.available && (
+        <p className="text-sm text-muted-foreground">
+          {data.reason === 'outside-conus'
+            ? aqi?.pollen != null
+              ? `Pollen ${aqi.pollen.toFixed(0)} grains/m³ (Open-Meteo CAMS). Detailed US pollen categories cover the continental US.`
+              : 'Detailed pollen categories cover the continental US; no pollen data for this location right now.'
+            : data.reason === 'not-configured' && !(aqi?.pollenSpecies?.length)
+              ? 'US pollen source pending activation. Tree, grass, and weed risk will appear here once it is connected.'
+              : 'Pollen data unavailable right now.'}
+        </p>
+      )}
+      {data && !data.available && aqi?.pollenSpecies && aqi.pollenSpecies.length > 0 && (
+        <div className="mt-3 grid gap-1.5">
+          {aqi.pollenSpecies.map((s) => (
+            <div key={s.name} className="flex items-center justify-between text-[13px]">
+              <span className="font-semibold">{s.name}</span>
+              <span className="text-muted-foreground">{s.value.toFixed(s.value < 10 ? 1 : 0)} grains/m³</span>
+            </div>
+          ))}
+          <p className="text-[12px] text-muted-foreground">Source: Open-Meteo CAMS (Europe)</p>
+        </div>
+      )}
+      {data?.available && data.days && data.days.length > 0 && (
+        <>
+          <div className="flex flex-wrap gap-2">
+            <RiskChip label="Tree" risk={data.days[0].tree.risk} />
+            <RiskChip label="Grass" risk={data.days[0].grass.risk} />
+            <RiskChip label="Weed" risk={data.days[0].weed.risk} />
+          </div>
+          {data.topSpecies && data.topSpecies.length > 0 && (
+            <p className="mt-2 text-[12.5px] text-muted-foreground">
+              Top species today: {data.topSpecies.map((s) => `${s.name} (${s.risk.toLowerCase()})`).join(', ')}
+            </p>
+          )}
+          <div className="mt-3 grid gap-1.5">
+            {data.days.map((d, i) => (
+              <div key={d.date} className="flex items-center justify-between gap-2 text-[13px]">
+                <span className="font-semibold">{i === 0 ? 'Today' : d.dayOfWeek.slice(0, 3)}</span>
+                <span className="text-muted-foreground">
+                  Tree {d.tree.risk.toLowerCase()} · Grass {d.grass.risk.toLowerCase()} · Weed{' '}
+                  {d.weed.risk.toLowerCase()}
+                </span>
+                <RiskChip label="Total" risk={d.total.risk} />
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[12px] text-muted-foreground">Source: The Weather Company</p>
         </>
       )}
     </SectionCard>

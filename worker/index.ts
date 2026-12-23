@@ -17,6 +17,7 @@ import {
   regionForCoords,
   ukFeedSource,
 } from '../src/lib/uk-alerts';
+import { parseTwcPollen, pollenCacheFresh, pollenUnavailableReason } from '../src/lib/pollen';
 
 interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> };
@@ -25,6 +26,9 @@ interface Env {
   /** Met Office DataHub NSWWS key (Worker secret). Optional: without it
    *  UK alerts fall back to the keyless regional RSS feed. */
   METOFFICE_API_KEY?: string;
+  /** The Weather Company key (Worker secret). Optional: without it
+   *  /api/pollen reports not-configured; UI keeps CAMS pollen. */
+  WEATHERCOMPANY_API_KEY?: string;
 }
 
 interface D1Database {
@@ -414,6 +418,59 @@ async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
   });
 }
 
+async function handlePollen(env: Env, url: URL): Promise<Response> {
+  const lat = Number(url.searchParams.get('lat'));
+  const lon = Number(url.searchParams.get('lon'));
+  const reason = pollenUnavailableReason(Boolean(env.WEATHERCOMPANY_API_KEY), lat, lon);
+  if (reason) return json({ available: false, reason, source: 'The Weather Company' });
+  const loc = await resolveLocation(env, lat, lon, url.searchParams.get('name'));
+  const today = isoDate(Date.now());
+  // D1 cache: one upstream call per grid cell per day. Cache failures
+  // (e.g. migration not applied yet) never break the endpoint.
+  try {
+    const cached = await env.DB.prepare(
+      'SELECT payload, fetched_at FROM pollen_cache WHERE location_id = ? AND date = ?',
+    )
+      .bind(loc.id, today)
+      .first<{ payload: string; fetched_at: number }>();
+    if (cached && pollenCacheFresh(cached.fetched_at, Date.now())) {
+      return json({
+        available: true,
+        source: 'The Weather Company',
+        cached: true,
+        ...parseTwcPollen(JSON.parse(cached.payload)),
+      });
+    }
+  } catch {
+    // fall through to upstream
+  }
+  try {
+    const upstream =
+      'https://api.weather.com/v3/wx/indices/pollen/forecast/daily/5day' +
+      `?geocode=${lat.toFixed(4)},${lon.toFixed(4)}&format=json&language=en-US` +
+      `&apiKey=${encodeURIComponent(env.WEATHERCOMPANY_API_KEY as string)}`;
+    const res = await fetch(upstream, {
+      headers: { 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' },
+    });
+    if (!res.ok) throw new Error(`TWC pollen ${res.status}`);
+    const payload: unknown = await res.json();
+    const parsed = parseTwcPollen(payload); // validate before caching
+    try {
+      await env.DB.prepare(
+        `INSERT INTO pollen_cache (location_id, date, payload, fetched_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(location_id, date) DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at`,
+      )
+        .bind(loc.id, today, JSON.stringify(payload), Date.now())
+        .run();
+    } catch {
+      // cache write is best-effort
+    }
+    return json({ available: true, source: 'The Weather Company', cached: false, ...parsed });
+  } catch {
+    return json({ available: false, reason: 'upstream', source: 'The Weather Company' });
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -426,6 +483,7 @@ export default {
         if (url.pathname === '/api/history') return await handleHistory(env, url);
         if (url.pathname === '/api/summary') return await handleSummary(env, url);
         if (url.pathname === '/api/alerts-uk') return await handleUkAlerts(env, url);
+        if (url.pathname === '/api/pollen') return await handlePollen(env, url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch (err) {

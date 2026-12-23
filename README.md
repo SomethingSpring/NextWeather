@@ -147,3 +147,22 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   regional RSS feed instead (region by coarse bounding box,
   `"feed":"rss"`), so deploys are safe before the secret is set.
   US coords keep NWS; elsewhere an honest not-covered state.
+
+## US pollen (2026-12-23, awaiting key)
+
+- `GET /api/pollen?lat&lon`: The Weather Company Daily Pollen
+  Forecast Index (5-day, CONUS only), parsed in `src/lib/pollen.ts`
+  (total/tree/grass/weed risk + index + count, top species).
+  D1 `pollen_cache` (migration `0002_pollen.sql`) keyed by
+  location_id + date: one upstream call per grid cell per day.
+- Secret setup: Cloudflare dashboard -> Workers & Pages ->
+  `nextweather` -> Settings -> Variables and Secrets -> Add ->
+  type Secret, name `WEATHERCOMPANY_API_KEY`, value = the Weather
+  Company developer beta key. No redeploy needed. Verify:
+  `GET /api/pollen?lat=39.7047&lon=-105.0814` returns
+  `"available":true` with 5 days.
+- Until then (or on upstream failure / outside CONUS) the endpoint
+  returns `available:false` with a reason and the Air Quality view
+  shows an honest pending state; Europe keeps Open-Meteo CAMS
+  pollen. Note: whether the beta/free tier includes the pollen
+  product is unconfirmed until the key is tested live.

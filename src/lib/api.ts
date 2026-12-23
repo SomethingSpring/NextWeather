@@ -1,5 +1,8 @@
 // Client-side data fetching. All sources are free and keyless.
 import { isUkCoords } from './uk-alerts';
+import { AQ_CURRENT_VARS, parseAirQuality, type AirQuality } from './air-quality';
+
+export type { AirQuality };
 // Forecast data is requested in imperial units; metric display converts
 // client-side (see weather.ts).
 
@@ -70,14 +73,6 @@ export interface Forecast {
     wind_direction_10m_dominant: Array<number | null>;
   };
   dailyUnits: Record<string, string>;
-}
-
-export interface AirQuality {
-  usAqi: number | null;
-  pm25: number | null;
-  ozone: number | null;
-  pollen: number | null; // max of available pollen types, grains/m3
-  time: string | null;
 }
 
 export interface WeatherAlert {
@@ -160,23 +155,15 @@ export async function fetchAirQuality(place: Place, signal?: AbortSignal): Promi
     latitude: String(place.lat),
     longitude: String(place.lon),
     timezone: 'auto',
-    current: 'us_aqi,pm2_5,ozone,grass_pollen,birch_pollen,ragweed_pollen,alder_pollen,mugwort_pollen,olive_pollen',
+    current: AQ_CURRENT_VARS,
+    hourly: 'us_aqi',
+    forecast_days: '3',
   });
-  const raw = await getJson<{ current?: Record<string, number | string | null> }>(
+  const raw = await getJson<unknown>(
     `https://air-quality-api.open-meteo.com/v1/air-quality?${params}`,
     signal,
   );
-  const c = raw.current ?? {};
-  const pollenVals = ['grass_pollen', 'birch_pollen', 'ragweed_pollen', 'alder_pollen', 'mugwort_pollen', 'olive_pollen']
-    .map((k) => c[k])
-    .filter((v): v is number => typeof v === 'number');
-  return {
-    usAqi: typeof c.us_aqi === 'number' ? c.us_aqi : null,
-    pm25: typeof c.pm2_5 === 'number' ? c.pm2_5 : null,
-    ozone: typeof c.ozone === 'number' ? c.ozone : null,
-    pollen: pollenVals.length ? Math.max(...pollenVals) : null,
-    time: typeof c.time === 'string' ? c.time : null,
-  };
+  return parseAirQuality(raw);
 }
 
 export type AlertsSource = 'nws' | 'metoffice' | 'none';
