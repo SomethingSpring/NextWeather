@@ -40,8 +40,14 @@ const TERRAIN = { source: 'dem', exaggeration: 1.3 };
 const ATTRIBUTION =
   '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://openfreemap.org/">OpenFreeMap</a> · Terrain <a href="https://mapterhorn.com/attribution">Mapterhorn</a> · Radar <a href="https://librewxr.net/">LibreWXR</a> (CC BY 4.0)';
 
-function darkStyle(): maplibregl.StyleSpecification {
-  return {
+// Module-level constant, NOT a function returning a fresh object:
+// react-map-gl identity-checks the mapStyle prop
+// (nextProps.mapStyle !== currProps.mapStyle) and calls
+// map.setStyle() on any identity change. A fresh style object per
+// render meant setStyle ran on every playback frame tick, tearing
+// down and re-adding the radar/DEM sources and refetching tiles,
+// which flashed blank between frames in dark theme.
+const DARK_STYLE: maplibregl.StyleSpecification = {
     version: 8,
     sources: {
       'esri-dark-base': {
@@ -64,9 +70,8 @@ function darkStyle(): maplibregl.StyleSpecification {
       { id: 'background', type: 'background', paint: { 'background-color': '#0b1220' } },
       { id: 'esri-dark-base', type: 'raster', source: 'esri-dark-base' },
       { id: 'esri-dark-ref', type: 'raster', source: 'esri-dark-ref' },
-    ],
-  };
-}
+  ],
+};
 
 export default function Radar({ place, theme, timezone, full }: Props) {
   const mapRef = useRef<MapRef>(null);
@@ -198,7 +203,7 @@ export default function Radar({ place, theme, timezone, full }: Props) {
           }}
           maxPitch={70}
           mapStyle={
-            theme === 'light' ? 'https://tiles.openfreemap.org/styles/liberty' : darkStyle()
+            theme === 'light' ? 'https://tiles.openfreemap.org/styles/liberty' : DARK_STYLE
           }
           // Controlled terrain: null removes it (react-map-gl applies
           // the prop on style/source load, so it survives theme swaps).
@@ -277,8 +282,12 @@ export default function Radar({ place, theme, timezone, full }: Props) {
                 type="raster"
                 beforeId={beforeId}
                 paint={{
+                  // Instant swap between preloaded frames, no
+                  // crossfade: crossfading 0.65 -> 0.65 dips total
+                  // opacity mid-transition (both layers ~0.33),
+                  // which reads as a flash over the dark basemap.
                   'raster-opacity': i === frameIdx ? 0.65 : 0,
-                  'raster-opacity-transition': { duration: 250, delay: 0 },
+                  'raster-opacity-transition': { duration: 0, delay: 0 },
                   'raster-fade-duration': 0,
                 }}
               />
