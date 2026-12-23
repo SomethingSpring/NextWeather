@@ -1,7 +1,7 @@
-// UK weather warnings from the Met Office keyless RSS feeds.
-// Regional feeds are coarse (whole-region warnings, not street-level);
-// coords map to a region with approximate bounding boxes. Precise
-// polygon warnings would need the Met Office DataHub NSWWS API key.
+// UK weather warnings from the Met Office. Primary: DataHub NSWWS
+// polygon feed (Worker secret METOFFICE_API_KEY, point-in-polygon).
+// Fallback: keyless regional RSS feeds, coarse whole-region warnings;
+// coords map to a region with approximate bounding boxes.
 import type { WeatherAlert } from './api';
 
 export interface MetOfficeRegion {
@@ -136,4 +136,163 @@ export function parseMetOfficeRss(xml: string, region: MetOfficeRegion): Weather
       senderName: 'Met Office',
     };
   });
+}
+
+// ---- NSWWS polygon feed (DataHub) ----
+// GeoJSON properties per Met Office NSWWS docs (warningLevel,
+// weatherType[], warningHeadline, warningFurtherDetails, whatToExpect[],
+// validFromDate/validToDate, affectedAreas[{regionName, subRegions}]).
+// Mapping is defensive: several candidate names per field, so a v1.1
+// rename degrades to a plainer alert instead of breaking.
+
+type Ring = Array<[number, number]>; // [lon, lat] pairs
+
+/** Ray casting; ring may or may not repeat its first point. */
+export function pointInRing(lat: number, lon: number, ring: Ring): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i];
+    const [xj, yj] = ring[j];
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/** Polygon coordinates: [outer ring, ...holes]. */
+export function pointInPolygon(lat: number, lon: number, polygon: Ring[]): boolean {
+  if (!polygon.length || !pointInRing(lat, lon, polygon[0])) return false;
+  return !polygon.slice(1).some((hole) => pointInRing(lat, lon, hole));
+}
+
+export function geometryContainsPoint(
+  geometry: { type?: string; coordinates?: unknown } | null | undefined,
+  lat: number,
+  lon: number,
+): boolean {
+  if (!geometry?.coordinates) return false;
+  if (geometry.type === 'Polygon') {
+    return pointInPolygon(lat, lon, geometry.coordinates as Ring[]);
+  }
+  if (geometry.type === 'MultiPolygon') {
+    return (geometry.coordinates as Ring[][]).some((p) => pointInPolygon(lat, lon, p));
+  }
+  return false;
+}
+
+/** Atom feed -> rel="related" snapshot URL (the issued-warnings GeoJSON). */
+export function parseNswwsRelatedLink(atomXml: string): string | null {
+  for (const m of atomXml.matchAll(/<link\b[^>]*>/gi)) {
+    const tagText = m[0];
+    if (!/rel\s*=\s*["']related["']/i.test(tagText)) continue;
+    const href = tagText.match(/href\s*=\s*["']([^"']+)["']/i)?.[1];
+    if (href) return href.replace(/&amp;/g, '&');
+  }
+  return null;
+}
+
+function pickString(props: Record<string, unknown>, names: string[]): string {
+  for (const n of names) {
+    const v = props[n];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+function pickStringList(props: Record<string, unknown>, names: string[]): string[] {
+  for (const n of names) {
+    const v = props[n];
+    if (Array.isArray(v)) {
+      const out = v.filter((x): x is string => typeof x === 'string' && x.trim() !== '');
+      if (out.length) return out;
+    } else if (typeof v === 'string' && v.trim()) {
+      return [v.trim()];
+    }
+  }
+  return [];
+}
+
+function areaText(props: Record<string, unknown>): string {
+  const areas = props.affectedAreas ?? props.areas ?? props.regions;
+  if (Array.isArray(areas)) {
+    const parts = areas.flatMap((a) => {
+      if (typeof a === 'string') return [a];
+      if (a && typeof a === 'object') {
+        const o = a as Record<string, unknown>;
+        const subs = Array.isArray(o.subRegions)
+          ? o.subRegions.filter((s): s is string => typeof s === 'string')
+          : [];
+        if (subs.length) return subs;
+        const name = pickString(o, ['regionName', 'name', 'areaName']);
+        return name ? [name] : [];
+      }
+      return [];
+    });
+    if (parts.length) return `${parts.join(', ')} (warning area)`;
+  }
+  const flat = pickString(props, ['areaDesc', 'areaDescription', 'area']);
+  return flat ? `${flat} (warning area)` : 'Warning area covering this location';
+}
+
+export interface NswwsFeature {
+  properties?: Record<string, unknown>;
+  geometry?: { type?: string; coordinates?: unknown } | null;
+}
+
+/** Map one NSWWS feature to the shared alert shape, or null if the
+ *  warning is cancelled/expired. Caller filters by point-in-polygon. */
+export function mapNswwsFeature(feature: NswwsFeature, index = 0): WeatherAlert | null {
+  const props = feature.properties ?? {};
+  const status = pickString(props, ['warningStatus', 'status']).toUpperCase();
+  if (status === 'CANCELLED' || status === 'CANCELED' || status === 'EXPIRED') return null;
+  const levelRaw = pickString(props, ['warningLevel', 'level', 'colour', 'color', 'severity']);
+  const level = (levelRaw.match(/yellow|amber|red/i)?.[0] ?? '').toLowerCase();
+  const types = pickStringList(props, ['weatherType', 'weatherTypes', 'type', 'event'])
+    .map((t) => t.toLowerCase().replace(/_/g, ' ').trim())
+    .filter(Boolean);
+  const headline = pickString(props, ['warningHeadline', 'headline', 'title']);
+  const event = level
+    ? `${level[0].toUpperCase()}${level.slice(1)} warning${types.length ? ` of ${types.join(' and ')}` : ''}`
+    : headline || 'Met Office warning';
+  const onset = pickString(props, ['validFromDate', 'validFrom', 'validityStart', 'onset', 'effective']) || null;
+  const ends = pickString(props, ['validToDate', 'validTo', 'validityEnd', 'ends', 'expires']) || null;
+  const details = pickString(props, ['warningFurtherDetails', 'furtherDetails', 'description', 'details']);
+  const expect = pickStringList(props, ['whatToExpect', 'impacts', 'expectedImpacts']);
+  return {
+    id: pickString(props, ['warningId', 'id']) || `nswws-${index}`,
+    event,
+    headline: headline || event,
+    severity: severityForLevel(level),
+    urgency: '',
+    certainty: '',
+    expires: ends,
+    ends,
+    onset,
+    areaDesc: areaText(props),
+    parameters: {},
+    description: details || headline,
+    instruction: expect.length ? `What to expect:\n${expect.map((e) => `• ${e}`).join('\n')}` : null,
+    senderName: 'Met Office (NSWWS)',
+  };
+}
+
+/** All NSWWS warnings whose polygon covers the point. Throws on a
+ *  malformed collection so the Worker can fall back to RSS. */
+export function alertsFromNswwsGeoJson(raw: unknown, lat: number, lon: number): WeatherAlert[] {
+  const fc = raw as { type?: string; features?: unknown };
+  if (!fc || !Array.isArray(fc.features)) throw new Error('NSWWS: not a FeatureCollection');
+  const alerts: WeatherAlert[] = [];
+  fc.features.forEach((f, i) => {
+    const feature = f as NswwsFeature;
+    if (!geometryContainsPoint(feature.geometry, lat, lon)) return;
+    const alert = mapNswwsFeature(feature, i);
+    if (alert) alerts.push(alert);
+  });
+  return alerts;
+}
+
+/** Source selection: NSWWS only when a key exists and it answered. */
+export function ukFeedSource(hasKey: boolean, nswwsOk: boolean): 'nswws' | 'rss' {
+  return hasKey && nswwsOk ? 'nswws' : 'rss';
 }

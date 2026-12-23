@@ -1140,7 +1140,8 @@ function Views(props: ViewProps) {
             <p className="text-[12.5px] text-muted-foreground">
               {props.alertsSource === 'metoffice' ? (
                 <>
-                  Official warnings come from the Met Office (Crown copyright), by region. Not for life-safety
+                  Official warnings come from the Met Office (Crown copyright) for the warning area covering this
+                  location. Not for life-safety
                   decisions; check{' '}
                   <a href="https://www.metoffice.gov.uk/weather/warnings-and-advice/uk-warnings" target="_blank" rel="noreferrer" className="underline">
                     metoffice.gov.uk

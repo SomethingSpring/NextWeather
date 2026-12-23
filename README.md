@@ -129,9 +129,21 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
 
 ## UK alerts (2026-12-23)
 
-- UK coords route to `GET /api/alerts-uk?lat&lon`: Worker fetches the
-  Met Office keyless regional RSS feed (region by coarse bounding box,
-  `src/lib/uk-alerts.ts`), edge-cached ~10 min, yellow/amber/red mapped
-  to Moderate/Severe/Extreme. Regional warnings, not street-level;
-  precise polygons would need a Met Office DataHub NSWWS API key.
+- UK coords route to `GET /api/alerts-uk?lat&lon`. Primary source:
+  Met Office DataHub NSWWS polygon feed. The Worker reads the Atom
+  feed at `data.hub.api.metoffice.gov.uk/nswws/v1.1/objects/feed`
+  (`apikey` header), follows its `rel="related"` snapshot GeoJSON,
+  edge-caches it ~10 min, and point-in-polygon tests the location
+  (Polygon/MultiPolygon, holes handled) in `src/lib/uk-alerts.ts`.
+  Yellow/amber/red map to Moderate/Severe/Extreme.
+- Secret setup: Cloudflare dashboard -> Workers & Pages ->
+  `nextweather` -> Settings -> Variables and Secrets -> Add ->
+  type Secret, name `METOFFICE_API_KEY`, value = the DataHub
+  Warnings subscription key. Takes effect on the next request, no
+  redeploy. Verify: `GET /api/alerts-uk?lat=51.5074&lon=-0.1278`
+  returns `"feed":"nswws"` (and `"source":"Met Office NSWWS"`).
+- Fallback: with no secret, or on any NSWWS failure (non-200, bad
+  key, parse error), the Worker serves the keyless Met Office
+  regional RSS feed instead (region by coarse bounding box,
+  `"feed":"rss"`), so deploys are safe before the secret is set.
   US coords keep NWS; elsewhere an honest not-covered state.

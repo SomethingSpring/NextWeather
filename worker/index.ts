@@ -10,12 +10,21 @@ import {
   summaryCacheKey,
   type HistoryDay,
 } from '../src/lib/history';
-import { parseMetOfficeRss, regionForCoords } from '../src/lib/uk-alerts';
+import {
+  alertsFromNswwsGeoJson,
+  parseMetOfficeRss,
+  parseNswwsRelatedLink,
+  regionForCoords,
+  ukFeedSource,
+} from '../src/lib/uk-alerts';
 
 interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> };
   DB: D1Database;
   AI: { run: (model: string, input: unknown) => Promise<unknown> };
+  /** Met Office DataHub NSWWS key (Worker secret). Optional: without it
+   *  UK alerts fall back to the keyless regional RSS feed. */
+  METOFFICE_API_KEY?: string;
 }
 
 interface D1Database {
@@ -325,11 +334,62 @@ async function handleSummary(env: Env, url: URL): Promise<Response> {
 }
 
 
-async function handleUkAlerts(url: URL): Promise<Response> {
+const NSWWS_FEED = 'https://data.hub.api.metoffice.gov.uk/nswws/v1.1/objects/feed';
+const NSWWS_CACHE_KEY = 'https://nextweather.internal/nswws-issued-geojson';
+
+/** Precise polygon warnings via DataHub NSWWS. Throws on any failure
+ *  (missing/rotated key, non-200, parse error) so the caller falls
+ *  back to RSS; an empty collection is authoritative, not a failure. */
+async function nswwsAlerts(apiKey: string, lat: number, lon: number) {
+  const cache = (caches as unknown as { default: Cache }).default;
+  const cacheKey = new Request(NSWWS_CACHE_KEY);
+  const hit = await cache.match(cacheKey).catch(() => undefined);
+  if (hit) return alertsFromNswwsGeoJson(await hit.json(), lat, lon);
+  const headers = { apikey: apiKey, 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' };
+  const feedRes = await fetch(NSWWS_FEED, { headers });
+  if (!feedRes.ok) throw new Error(`NSWWS feed ${feedRes.status}`);
+  const related = parseNswwsRelatedLink(await feedRes.text());
+  if (!related) throw new Error('NSWWS feed: no related link');
+  const snapshot = new URL(related);
+  if (snapshot.protocol !== 'https:' || snapshot.hostname !== 'data.hub.api.metoffice.gov.uk') {
+    throw new Error('NSWWS feed: unexpected snapshot host');
+  }
+  const res = await fetch(snapshot.toString(), { headers });
+  if (!res.ok) throw new Error(`NSWWS snapshot ${res.status}`);
+  const geojson: unknown = await res.json();
+  const alerts = alertsFromNswwsGeoJson(geojson, lat, lon); // validates shape before caching
+  await cache
+    .put(
+      cacheKey,
+      new Response(JSON.stringify(geojson), {
+        headers: { 'cache-control': 'public, max-age=600', 'content-type': 'application/geo+json' },
+      }),
+    )
+    .catch(() => undefined);
+  return alerts;
+}
+
+async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
   const lat = Number(url.searchParams.get('lat'));
   const lon = Number(url.searchParams.get('lon'));
   const region = regionForCoords(lat, lon);
-  if (!region) return json({ alerts: [], region: null, source: 'Met Office' });
+  if (!region) return json({ alerts: [], region: null, source: 'Met Office', feed: 'none' });
+  // NSWWS polygons when the secret is set; RSS fallback on any failure,
+  // so deploys are safe before/without the secret.
+  if (env.METOFFICE_API_KEY) {
+    try {
+      const alerts = await nswwsAlerts(env.METOFFICE_API_KEY, lat, lon);
+      return json({
+        alerts,
+        region,
+        source: 'Met Office NSWWS',
+        feed: ukFeedSource(true, true),
+        attribution: 'Met Office, Crown copyright',
+      });
+    } catch {
+      // fall through to RSS
+    }
+  }
   const feedUrl = `https://www.metoffice.gov.uk/public/data/PWSCache/WarningsRSS/Region/${region.code}`;
   // Cache the RSS ~10 minutes at the edge; warnings update a few times a day.
   const cache = (caches as unknown as { default: Cache }).default;
@@ -349,6 +409,7 @@ async function handleUkAlerts(url: URL): Promise<Response> {
     alerts: parseMetOfficeRss(xml, region),
     region,
     source: 'Met Office',
+    feed: ukFeedSource(Boolean(env.METOFFICE_API_KEY), false),
     attribution: 'Met Office, Crown copyright',
   });
 }
@@ -364,7 +425,7 @@ export default {
       try {
         if (url.pathname === '/api/history') return await handleHistory(env, url);
         if (url.pathname === '/api/summary') return await handleSummary(env, url);
-        if (url.pathname === '/api/alerts-uk') return await handleUkAlerts(url);
+        if (url.pathname === '/api/alerts-uk') return await handleUkAlerts(env, url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch (err) {
