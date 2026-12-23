@@ -74,3 +74,5 @@ Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Rep
   (Overview/Hourly/10-Day/Radar/Conditions/Air Quality/Sun & Moon/Alerts)
 - 3D radar: MapLibre GL JS + OpenFreeMap (light) / Esri dark basemap +
   Mapterhorn DEM terrain, RainViewer draped, 2D/3D toggle, lazy-loaded
+- D1 historical data (grid-keyed locations, ERA5 backfill, History view)
+  and Workers AI summary with D1 cache (2026-12-22)

@@ -21,8 +21,11 @@ decided yet; sitemap/OG URLs are placeholders until then.
   weather icons (`src/components/icons.tsx`); no CDN icon packs.
 - MapLibre GL JS (lazy-loaded chunk) for the 3D radar: pitch + terrain
   exaggeration 1.3, 2D/3D toggle, RainViewer frames draped over terrain
-- Cloudflare Worker static assets + SPA fallback (`wrangler.toml`,
-  `public/_headers` for security headers/CSP)
+- Cloudflare Worker: static assets + SPA fallback + `/api/*`
+  (`worker/index.ts`, `run_worker_first`), D1 `nextweather-history`
+  (id `9c823bc4-d891-434b-a180-0f3bd1d4907a`, migrations in
+  `migrations/`), Workers AI binding, daily cron snapshot for seeded
+  Colorado locations. Security headers/CSP in `public/_headers`.
 - PWA: `public/manifest.webmanifest`, icons in `public/icons/`,
   service worker in `public/sw.js` (app shell cache + network-first
   weather API cache for offline last-forecast)
@@ -103,3 +106,21 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   "alerts unavailable" state instead of a false all-clear.
 - No accounts, push notifications, historical data, or compare view;
   those are v2 in `PLAN.md`.
+
+## History + AI summary (2026-12-22)
+
+- Location identity is the 2dp coordinate grid cell only
+  (`src/lib/history.ts`): `locations.grid_key` is unique, history and
+  AI rows key by `location_id`, names are display metadata + aliases.
+  Same-name places cannot collide; renames cannot split a location.
+  Concurrent first requests converge via INSERT OR IGNORE + SELECT.
+- `GET /api/history?lat&lon&name&days=30|90`: checks D1, backfills only
+  missing date ranges from Open-Meteo Archive (ERA5, daily in location
+  local timezone, stored per row with source + fetched_at). Final data
+  lags ~6 days; recent days are excluded until final, never overwritten
+  by partial data (upsert guard on provisional/fetched_at).
+- `GET /api/summary?lat&lon&name`: server fetches forecast facts,
+  prompts Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`) to use
+  only those numbers, caches in D1 by location + hour/facts hash so
+  repeat views cost 0 neurons. Per-IP rate limits; any AI failure
+  returns fallback and the client keeps the rule-based summary.

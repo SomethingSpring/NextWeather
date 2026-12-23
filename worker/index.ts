@@ -1,0 +1,353 @@
+// NextWeather Worker: static assets + /api/* (D1 history + Workers AI
+// summary). Location identity is the 2dp grid cell only; see
+// src/lib/history.ts. No user identity is stored: rounded coordinates,
+// display name, and weather facts only.
+import {
+  canonicalLocation,
+  historyStats,
+  mergeNames,
+  missingRanges,
+  summaryCacheKey,
+  type HistoryDay,
+} from '../src/lib/history';
+
+interface Env {
+  ASSETS: { fetch: (req: Request) => Promise<Response> };
+  DB: D1Database;
+  AI: { run: (model: string, input: unknown) => Promise<unknown> };
+}
+
+interface D1Database {
+  prepare: (sql: string) => D1Statement;
+  batch: (stmts: D1Statement[]) => Promise<unknown>;
+}
+interface D1Statement {
+  bind: (...values: unknown[]) => D1Statement;
+  first: <T>() => Promise<T | null>;
+  all: <T>() => Promise<{ results: T[] }>;
+  run: () => Promise<unknown>;
+}
+
+const MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
+const ARCHIVE_LAG_DAYS = 6; // ERA5 archive is ~5 days behind; stay final-only
+const SEEDED = [
+  { name: 'Lakewood, CO', lat: 39.7047, lon: -105.0814 },
+  { name: 'Denver, CO', lat: 39.7392, lon: -104.9903 },
+  { name: 'Boulder, CO', lat: 40.015, lon: -105.2705 },
+  { name: 'Colorado Springs, CO', lat: 38.8339, lon: -104.8214 },
+];
+
+// Modest per-IP rate limit (per isolate; D1 cache does the real work).
+const hits = new Map<string, { count: number; reset: number }>();
+function rateLimited(ip: string, limit: number): boolean {
+  const now = Date.now();
+  const entry = hits.get(ip);
+  if (!entry || entry.reset < now) {
+    hits.set(ip, { count: 1, reset: now + 60000 });
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > limit;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
+
+interface LocationRow {
+  id: number;
+  grid_key: string;
+  display_name: string | null;
+  aliases: string;
+  timezone: string | null;
+}
+
+/** Resolve (creating if needed) the canonical location row. Unique
+ *  grid_key + INSERT OR IGNORE makes concurrent first requests for the
+ *  same cell converge on one row. */
+async function resolveLocation(
+  env: Env,
+  lat: number,
+  lon: number,
+  name: string | null,
+): Promise<LocationRow> {
+  const c = canonicalLocation(lat, lon);
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO locations
+       (grid_key, grid_lat, grid_lon, cell_min_lat, cell_max_lat, cell_min_lon, cell_max_lon,
+        exact_lat, exact_lon, display_name, aliases, first_seen_at, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+  )
+    .bind(
+      c.gridKey, c.gridLat, c.gridLon, c.cellMinLat, c.cellMaxLat, c.cellMinLon, c.cellMaxLon,
+      c.exactLat, c.exactLon, name, now, now,
+    )
+    .run();
+  const row = await env.DB.prepare('SELECT * FROM locations WHERE grid_key = ?')
+    .bind(c.gridKey)
+    .first<LocationRow>();
+  if (!row) throw new Error('location resolve failed');
+  const merged = mergeNames(row.display_name, JSON.parse(row.aliases || '[]'), name);
+  await env.DB.prepare(
+    'UPDATE locations SET last_seen_at = ?, exact_lat = ?, exact_lon = ?, display_name = ?, aliases = ? WHERE id = ?',
+  )
+    .bind(now, c.exactLat, c.exactLon, merged.displayName, JSON.stringify(merged.aliases), row.id)
+    .run();
+  return { ...row, display_name: merged.displayName, aliases: JSON.stringify(merged.aliases) };
+}
+
+function isoDate(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+async function backfillHistory(
+  env: Env,
+  loc: LocationRow,
+  lat: number,
+  lon: number,
+  start: string,
+  end: string,
+): Promise<void> {
+  const existing = await env.DB.prepare(
+    'SELECT date FROM daily_history WHERE location_id = ? AND date BETWEEN ? AND ? AND provisional = 0',
+  )
+    .bind(loc.id, start, end)
+    .all<{ date: string }>();
+  const have = new Set(existing.results.map((r) => r.date));
+  const gaps = missingRanges(have, start, end);
+  for (const gap of gaps) {
+    const url =
+      `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}` +
+      `&start_date=${gap.start}&end_date=${gap.end}` +
+      '&daily=weather_code,temperature_2m_max,temperature_2m_min,temperature_2m_mean,' +
+      'precipitation_sum,snowfall_sum,wind_speed_10m_max' +
+      '&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=auto';
+    const res = await fetch(url, { headers: { 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' } });
+    if (!res.ok) throw new Error(`archive ${res.status}`);
+    const raw = (await res.json()) as {
+      timezone?: string;
+      daily?: Record<string, Array<number | string | null>>;
+    };
+    const d = raw.daily;
+    if (!d?.time) continue;
+    const tz = raw.timezone ?? loc.timezone;
+    if (tz && tz !== loc.timezone) {
+      await env.DB.prepare('UPDATE locations SET timezone = ? WHERE id = ?').bind(tz, loc.id).run();
+      loc.timezone = tz;
+    }
+    const fetchedAt = Date.now();
+    const stmts: D1Statement[] = [];
+    const dates = d.time as string[];
+    for (let i = 0; i < dates.length; i++) {
+      // Upsert: never duplicate (PK), never let partial/provisional or
+      // older data overwrite a complete final day.
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO daily_history
+             (location_id, date, tmax_f, tmin_f, tmean_f, precip_in, snowfall_in,
+              wind_max_mph, weather_code, source, timezone, provisional, fetched_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open-meteo-archive-era5', ?, 0, ?)
+           ON CONFLICT(location_id, date) DO UPDATE SET
+             tmax_f = excluded.tmax_f, tmin_f = excluded.tmin_f, tmean_f = excluded.tmean_f,
+             precip_in = excluded.precip_in, snowfall_in = excluded.snowfall_in,
+             wind_max_mph = excluded.wind_max_mph, weather_code = excluded.weather_code,
+             source = excluded.source, timezone = excluded.timezone,
+             provisional = 0, fetched_at = excluded.fetched_at
+           WHERE daily_history.provisional = 1 OR excluded.fetched_at > daily_history.fetched_at`,
+        ).bind(
+          loc.id,
+          dates[i],
+          d.temperature_2m_max?.[i] ?? null,
+          d.temperature_2m_min?.[i] ?? null,
+          d.temperature_2m_mean?.[i] ?? null,
+          d.precipitation_sum?.[i] ?? null,
+          d.snowfall_sum?.[i] ?? null,
+          d.wind_speed_10m_max?.[i] ?? null,
+          d.weather_code?.[i] ?? null,
+          tz,
+          fetchedAt,
+        ),
+      );
+    }
+    await env.DB.batch(stmts);
+  }
+}
+
+async function handleHistory(env: Env, url: URL): Promise<Response> {
+  const lat = Number(url.searchParams.get('lat'));
+  const lon = Number(url.searchParams.get('lon'));
+  const name = url.searchParams.get('name');
+  const days = Math.min(365, Math.max(7, Number(url.searchParams.get('days') ?? 90) || 90));
+  const loc = await resolveLocation(env, lat, lon, name);
+  const endMs = Date.now() - ARCHIVE_LAG_DAYS * 86400000;
+  const end = isoDate(endMs);
+  const start = isoDate(endMs - (days - 1) * 86400000);
+  let backfillError: string | null = null;
+  try {
+    await backfillHistory(env, loc, lat, lon, start, end);
+  } catch (err) {
+    backfillError = err instanceof Error ? err.message : 'backfill failed';
+  }
+  const rows = await env.DB.prepare(
+    `SELECT date, tmax_f, tmin_f, tmean_f, precip_in, snowfall_in, wind_max_mph,
+            weather_code, provisional
+     FROM daily_history WHERE location_id = ? AND date BETWEEN ? AND ? ORDER BY date`,
+  )
+    .bind(loc.id, start, end)
+    .all<Record<string, number | string | null>>();
+  const history: HistoryDay[] = rows.results.map((r) => ({
+    date: String(r.date),
+    tmaxF: r.tmax_f as number | null,
+    tminF: r.tmin_f as number | null,
+    tmeanF: r.tmean_f as number | null,
+    precipIn: r.precip_in as number | null,
+    snowfallIn: r.snowfall_in as number | null,
+    windMaxMph: r.wind_max_mph as number | null,
+    weatherCode: r.weather_code as number | null,
+    provisional: r.provisional === 1,
+  }));
+  return json({
+    location: {
+      id: loc.id,
+      gridKey: loc.grid_key,
+      name: loc.display_name,
+      timezone: loc.timezone,
+    },
+    range: { start, end, days },
+    source: 'Open-Meteo Archive (ERA5), daily in location local time',
+    note: `Final archive data lags about ${ARCHIVE_LAG_DAYS} days; recent days are excluded until final.`,
+    backfillError,
+    days: history,
+    stats: historyStats(history),
+  });
+}
+
+async function handleSummary(env: Env, url: URL): Promise<Response> {
+  const lat = Number(url.searchParams.get('lat'));
+  const lon = Number(url.searchParams.get('lon'));
+  const name = url.searchParams.get('name');
+  const loc = await resolveLocation(env, lat, lon, name);
+
+  // Facts are fetched server-side; client numbers are never trusted.
+  const fcUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    '&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,wind_gusts_10m' +
+    '&hourly=temperature_2m,precipitation_probability,precipitation,snowfall,weather_code,wind_gusts_10m' +
+    '&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,snowfall_sum,precipitation_probability_max' +
+    '&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=auto&forecast_days=3';
+  const res = await fetch(fcUrl, { headers: { 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' } });
+  if (!res.ok) return json({ summary: null, fallback: true, reason: `forecast ${res.status}` });
+  const fc = (await res.json()) as {
+    timezone?: string;
+    current: Record<string, number | string>;
+    hourly: Record<string, Array<number | string | null>>;
+    daily: Record<string, Array<number | string | null>>;
+  };
+  if (fc.timezone && fc.timezone !== loc.timezone) {
+    await env.DB.prepare('UPDATE locations SET timezone = ? WHERE id = ?').bind(fc.timezone, loc.id).run();
+  }
+  const nowHour = String(fc.current.time).slice(0, 13);
+  let idx = 0;
+  (fc.hourly.time as string[]).forEach((t, i) => {
+    if (t.slice(0, 13) <= nowHour) idx = i;
+  });
+  const next24 = (key: string) => (fc.hourly[key] ?? []).slice(idx, idx + 24) as Array<number | null>;
+  const temps = next24('temperature_2m').filter((v): v is number => v != null);
+  const probs = next24('precipitation_probability').filter((v): v is number => v != null);
+  const facts = {
+    place: loc.display_name ?? name ?? 'this location',
+    timezone: fc.timezone,
+    nowLocal: fc.current.time,
+    currentTempF: fc.current.temperature_2m,
+    feelsLikeF: fc.current.apparent_temperature,
+    weatherCode: fc.current.weather_code,
+    windMph: fc.current.wind_speed_10m,
+    gustMph: fc.current.wind_gusts_10m,
+    next24HighF: temps.length ? Math.max(...temps) : null,
+    next24LowF: temps.length ? Math.min(...temps) : null,
+    maxPrecipChancePct: probs.length ? Math.max(...probs) : null,
+    precipNext24In: Math.round(next24('precipitation').reduce((a, v) => a + (v ?? 0), 0) * 100) / 100,
+    snowNext24In: Math.round(next24('snowfall').reduce((a, v) => a + (v ?? 0), 0) * 100) / 100,
+    todayHighF: fc.daily.temperature_2m_max?.[0] ?? null,
+    todayLowF: fc.daily.temperature_2m_min?.[0] ?? null,
+    tomorrowHighF: fc.daily.temperature_2m_max?.[1] ?? null,
+    tomorrowLowF: fc.daily.temperature_2m_min?.[1] ?? null,
+  };
+  const cacheKey = summaryCacheKey(JSON.stringify(facts), Date.now());
+  const cached = await env.DB.prepare(
+    'SELECT summary, model, created_at FROM ai_summaries WHERE location_id = ? AND cache_key = ?',
+  )
+    .bind(loc.id, cacheKey)
+    .first<{ summary: string; model: string; created_at: number }>();
+  if (cached) {
+    return json({ summary: cached.summary, model: cached.model, cached: true, locationId: loc.id });
+  }
+  try {
+    const out = (await env.AI.run(MODEL, {
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You write a terse plain-English weather summary for a dashboard. Use ONLY the numbers in the facts JSON; never invent or estimate other numbers. 2-3 short sentences, no preamble, no bullet list, no em dashes. Mention precip/snow timing only if the facts support it.',
+        },
+        { role: 'user', content: `Facts: ${JSON.stringify(facts)}` },
+      ],
+      max_tokens: 160,
+      temperature: 0.3,
+    })) as { response?: string };
+    const summary = out.response?.trim();
+    if (!summary) throw new Error('empty AI response');
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO ai_summaries (location_id, cache_key, summary, model, created_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+      .bind(loc.id, cacheKey, summary, MODEL, Date.now())
+      .run();
+    return json({ summary, model: MODEL, cached: false, locationId: loc.id });
+  } catch (err) {
+    // Client falls back to the rule-based summary; AI failure is never fatal.
+    return json({
+      summary: null,
+      fallback: true,
+      reason: err instanceof Error ? err.message.slice(0, 200) : 'AI unavailable',
+    });
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/api/')) {
+      const ip = request.headers.get('cf-connecting-ip') ?? 'unknown';
+      if (rateLimited(ip, url.pathname === '/api/summary' ? 20 : 60)) {
+        return json({ error: 'rate limited' }, 429);
+      }
+      try {
+        if (url.pathname === '/api/history') return await handleHistory(env, url);
+        if (url.pathname === '/api/summary') return await handleSummary(env, url);
+        if (url.pathname === '/api/health') return json({ ok: true });
+        return json({ error: 'not found' }, 404);
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : 'error' }, 500);
+      }
+    }
+    return env.ASSETS.fetch(request);
+  },
+
+  // Daily snapshot: keep seeded Colorado locations' history current.
+  async scheduled(_event: unknown, env: Env): Promise<void> {
+    const endMs = Date.now() - ARCHIVE_LAG_DAYS * 86400000;
+    for (const seed of SEEDED) {
+      try {
+        const loc = await resolveLocation(env, seed.lat, seed.lon, seed.name);
+        await backfillHistory(env, loc, seed.lat, seed.lon, isoDate(endMs - 13 * 86400000), isoDate(endMs));
+      } catch {
+        // next cron run retries; gaps are backfilled then
+      }
+    }
+  },
+};
