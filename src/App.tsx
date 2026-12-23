@@ -451,7 +451,6 @@ export default function App() {
                   unavailable={alertsUnavailable}
                   source={alertsSource}
                   place={place}
-                  fetchedAt={fetchedAt}
                   loading={loading && !forecast}
                   timezone={forecast?.timezone}
                 />
@@ -844,7 +843,6 @@ function AlertsBanner({
   unavailable,
   source = 'nws',
   place,
-  fetchedAt,
   loading,
   timezone,
   detailed = false,
@@ -853,7 +851,6 @@ function AlertsBanner({
   unavailable: boolean;
   source?: AlertsSource;
   place: Place;
-  fetchedAt: number | null;
   loading: boolean;
   timezone?: string;
   detailed?: boolean;
@@ -864,7 +861,6 @@ function AlertsBanner({
     [alerts, timezone],
   );
   if (loading) return <Skeleton style={{ height: 44, marginBottom: 14 }} />;
-  const checked = fetchedAt ? clockInZone(fetchedAt, timezone) : null;
 
   if (unavailable || alerts === null) {
     return (
@@ -894,8 +890,7 @@ function AlertsBanner({
             </>
           ) : (
             <>
-              <b>No active alerts</b> for {place.name}. {source === 'metoffice' ? 'Met Office' : 'National Weather Service'}
-              {checked ? ` checked ${checked}` : ''}.
+              <b>No active alerts</b> for {place.name} ({source === 'metoffice' ? 'Met Office' : 'National Weather Service'}).
             </>
           )}
         </span>
@@ -1076,7 +1071,11 @@ function Views(props: ViewProps) {
     </SectionCard>
   );
   const air = <AirQualityCard aqi={props.aqi} />;
-  const pollen = <PollenCard place={place} aqi={props.aqi} />;
+  const pollenData = usePollen(place, view === 'air');
+  const pollenVisible =
+    (pollenData?.available === true && (pollenData.days?.length ?? 0) > 0) ||
+    (props.aqi?.pollenSpecies?.length ?? 0) > 0;
+  const pollen = pollenVisible ? <PollenCard data={pollenData} aqi={props.aqi} /> : null;
   const sun = <SunCard forecast={f} />;
   const moon = <MoonCard forecast={f} />;
 
@@ -1113,7 +1112,7 @@ function Views(props: ViewProps) {
       return (
         <main className="grid gap-3.5">
           {hero}
-          <div className="grid gap-3.5 md:grid-cols-2">
+          <div className={pollenVisible ? 'grid gap-3.5 md:grid-cols-2' : 'grid gap-3.5'}>
             {air}
             {pollen}
           </div>
@@ -1152,7 +1151,6 @@ function Views(props: ViewProps) {
               unavailable={props.alertsUnavailable}
               source={props.alertsSource}
               place={place}
-              fetchedAt={props.fetchedAt}
               loading={false}
               timezone={f.timezone}
               detailed
@@ -1492,9 +1490,10 @@ function RiskChip({ label, risk }: { label: string; risk: string }) {
   );
 }
 
-function PollenCard({ place, aqi }: { place: Place; aqi: AirQuality | null }) {
+function usePollen(place: Place, enabled: boolean): PollenResponse | null {
   const [data, setData] = useState<PollenResponse | null>(null);
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     setData(null);
     const q = new URLSearchParams({ lat: String(place.lat), lon: String(place.lon), name: chipLabel(place) });
@@ -1509,34 +1508,19 @@ function PollenCard({ place, aqi }: { place: Place; aqi: AirQuality | null }) {
     return () => {
       cancelled = true;
     };
-  }, [place]);
+  }, [place, enabled]);
+  return data;
+}
 
+/** Renders only with real data: TWC categories, or CAMS species (Europe).
+ *  No pending/unavailable state; the card is hidden entirely otherwise. */
+function PollenCard({ data, aqi }: { data: PollenResponse | null; aqi: AirQuality | null }) {
+  const hasTwc = data?.available === true && !!data.days && data.days.length > 0;
+  const species = aqi?.pollenSpecies ?? [];
+  if (!hasTwc && species.length === 0) return null;
   return (
     <SectionCard title="Pollen">
-      {!data && <Skeleton style={{ height: 120 }} />}
-      {data && !data.available && (
-        <p className="text-sm text-muted-foreground">
-          {data.reason === 'outside-conus'
-            ? aqi?.pollen != null
-              ? `Pollen ${aqi.pollen.toFixed(0)} grains/m³ (Open-Meteo CAMS). Detailed US pollen categories cover the continental US.`
-              : 'Detailed pollen categories cover the continental US; no pollen data for this location right now.'
-            : data.reason === 'not-configured' && !(aqi?.pollenSpecies?.length)
-              ? 'US pollen source pending activation. Tree, grass, and weed risk will appear here once it is connected.'
-              : 'Pollen data unavailable right now.'}
-        </p>
-      )}
-      {data && !data.available && aqi?.pollenSpecies && aqi.pollenSpecies.length > 0 && (
-        <div className="mt-3 grid gap-1.5">
-          {aqi.pollenSpecies.map((s) => (
-            <div key={s.name} className="flex items-center justify-between text-[13px]">
-              <span className="font-semibold">{s.name}</span>
-              <span className="text-muted-foreground">{s.value.toFixed(s.value < 10 ? 1 : 0)} grains/m³</span>
-            </div>
-          ))}
-          <p className="text-[12px] text-muted-foreground">Source: Open-Meteo CAMS (Europe)</p>
-        </div>
-      )}
-      {data?.available && data.days && data.days.length > 0 && (
+      {hasTwc && data?.days && (
         <>
           <div className="flex flex-wrap gap-2">
             <RiskChip label="Tree" risk={data.days[0].tree.risk} />
@@ -1561,6 +1545,19 @@ function PollenCard({ place, aqi }: { place: Place; aqi: AirQuality | null }) {
             ))}
           </div>
           <p className="mt-2 text-[12px] text-muted-foreground">Source: The Weather Company</p>
+        </>
+      )}
+      {!hasTwc && species.length > 0 && (
+        <>
+          <div className="grid gap-1.5">
+            {species.map((s) => (
+              <div key={s.name} className="flex items-center justify-between text-[13px]">
+                <span className="font-semibold">{s.name}</span>
+                <span className="text-muted-foreground">{s.value.toFixed(s.value < 10 ? 1 : 0)} grains/m³</span>
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[12px] text-muted-foreground">Source: Open-Meteo CAMS (Europe)</p>
         </>
       )}
     </SectionCard>

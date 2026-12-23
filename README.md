@@ -100,8 +100,8 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
 - SEO is basics only (title/meta/OG/robots/sitemap placeholder). No
   prerendered per-location pages yet; that is the LLAAA-site pattern if
   search traffic matters.
-- Pollen: Open-Meteo pollen is Europe-only, so US locations show
-  "Pollen data not available here" honestly.
+- Pollen: Open-Meteo pollen is Europe-only. The Pollen card is
+  hidden entirely where no pollen data exists for the location.
 - Alerts are US-only (NWS); non-US locations show an honest
   "alerts unavailable" state instead of a false all-clear.
 - No accounts, push notifications, historical data, or compare view;
@@ -162,7 +162,7 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   `GET /api/pollen?lat=39.7047&lon=-105.0814` returns
   `"available":true` with 5 days.
 - Until then (or on upstream failure / outside CONUS) the endpoint
-  returns `available:false` with a reason and the Air Quality view
-  shows an honest pending state; Europe keeps Open-Meteo CAMS
-  pollen. Note: whether the beta/free tier includes the pollen
+  returns `available:false` with a reason and the Pollen card is
+  hidden entirely (Caleb, 2026-12-23); Europe keeps Open-Meteo CAMS
+  pollen species in the card when present. Note: whether the beta/free tier includes the pollen
   product is unconfirmed until the key is tested live.
