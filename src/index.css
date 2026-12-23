@@ -178,10 +178,7 @@
 .alert.sev-unknown { border-left-color: var(--muted-foreground); }
 
 .search-results {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  right: 0;
+  position: fixed;
   background: var(--popover);
   color: var(--popover-foreground);
   border: 1px solid var(--border);
@@ -192,8 +189,10 @@
 }
 .search-results button {
   display: flex;
+  align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+  white-space: nowrap;
   width: 100%;
   text-align: left;
   padding: 10px 14px;
@@ -204,10 +203,19 @@
 }
 .search-results button:hover,
 .search-results button.active { background: var(--accent); }
+.search-results .name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .search-results .where {
   color: var(--muted-foreground);
   font-size: 12.5px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 55%;
+  flex-shrink: 1;
 }
 
 .day-row {

@@ -1,7 +1,8 @@
 // NextWeather main site: shadcn dashboard-01 layout (collapsible sidebar,
 // SidebarInset, header with trigger + search) with selectable data views.
 // 3D radar (MapLibre) is lazy-loaded so it stays out of the initial bundle.
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CalendarDays,
   ChartArea,
@@ -633,6 +634,34 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [locating, setLocating] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [dropPos, setDropPos] = useState<{ top: number; left: number; width: number } | null>(
+    null,
+  );
+
+  // Dropdown is portaled to <body> with fixed positioning so it can be
+  // wider than the sidebar instead of clipping at its edge.
+  useLayoutEffect(() => {
+    if (!open || results.length === 0) {
+      setDropPos(null);
+      return;
+    }
+    const place = () => {
+      const el = inputRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const width = Math.min(Math.max(340, rect.width), window.innerWidth - 16);
+      const left = Math.min(Math.max(8, rect.left), window.innerWidth - width - 8);
+      setDropPos({ top: rect.bottom + 6, left, width });
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [open, results.length]);
   const [geoError, setGeoError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -691,6 +720,7 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
         <div className="relative min-w-0 flex-1">
           <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
           <input
+            ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onFocus={() => results.length && setOpen(true)}
@@ -711,24 +741,35 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
             aria-label="Search city or ZIP"
             className="h-9 w-full rounded-md border border-input bg-background py-1.5 pl-8 pr-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           />
-          {open && results.length > 0 && (
-            <div className="search-results" role="listbox" aria-label="Search results">
-              {results.map((r, i) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  role="option"
-                  aria-selected={i === active}
-                  className={i === active ? 'active' : ''}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => choose(r)}
-                >
-                  <span>{r.name}</span>
-                  <span className="where">{[r.admin1, r.country].filter(Boolean).join(', ')}</span>
-                </button>
-              ))}
-            </div>
-          )}
+          {open &&
+            results.length > 0 &&
+            dropPos &&
+            createPortal(
+              <div
+                className="search-results"
+                role="listbox"
+                aria-label="Search results"
+                style={{ top: dropPos.top, left: dropPos.left, width: dropPos.width }}
+              >
+                {results.map((r, i) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    role="option"
+                    aria-selected={i === active}
+                    className={i === active ? 'active' : ''}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => choose(r)}
+                  >
+                    <span className="name">{r.name}</span>
+                    <span className="where">
+                      {[r.admin1, r.country].filter(Boolean).join(', ')}
+                    </span>
+                  </button>
+                ))}
+              </div>,
+              document.body,
+            )}
         </div>
         <Button
           variant="outline"
@@ -1064,7 +1105,7 @@ function Views(props: ViewProps) {
     </SectionCard>
   );
   const radarCard = (full: boolean) => (
-    <SectionCard title="Radar · past 2 hours · 3D terrain">
+    <SectionCard title="Radar · past 2 hours + 1 hour forecast · 3D terrain">
       <Suspense fallback={<Skeleton style={{ height: full ? 420 : 320 }} />}>
         <Radar place={place} theme={theme} timezone={f.timezone} full={full} />
       </Suspense>
@@ -1774,8 +1815,8 @@ function Footer({ navigate }: { navigate: (path: string) => void }) {
           National Weather Service
         </a>{' '}
         ·{' '}
-        <a href="https://www.rainviewer.com/" target="_blank" rel="noreferrer" className="underline">
-          RainViewer
+        <a href="https://librewxr.net/" target="_blank" rel="noreferrer" className="underline">
+          LibreWXR
         </a>{' '}
         ·{' '}
         <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer" className="underline">
@@ -1852,7 +1893,7 @@ function PrivacyPage() {
       <h2>Third-party data providers</h2>
       <p>
         Forecast and air-quality requests go to Open-Meteo, alerts to the National Weather Service (api.weather.gov),
-        radar tiles to RainViewer, and map/terrain tiles to OpenFreeMap/OpenStreetMap, Mapterhorn, and Esri. Each
+        radar tiles to LibreWXR (RainViewer as fallback), and map/terrain tiles to OpenFreeMap/OpenStreetMap, Mapterhorn, and Esri. Each
         provider sees your IP address and the coordinates you asked about, under their own privacy policies. We do
         not sell or share anything ourselves.
       </p>
@@ -1881,7 +1922,7 @@ function TermsPage() {
       <h2>Use of this site</h2>
       <p>
         NextWeather is a free, non-commercial weather dashboard provided as-is, without warranties of any kind.
-        Weather data comes from Open-Meteo, the National Weather Service, and RainViewer, and forecasts can be wrong,
+        Weather data comes from Open-Meteo, the National Weather Service, and LibreWXR, and forecasts can be wrong,
         delayed, or unavailable.
       </p>
       <h2>Not for life-safety decisions</h2>
@@ -1896,7 +1937,8 @@ function TermsPage() {
         </li>
         <li>US alerts by the National Weather Service / NOAA (public domain). UK warnings by the Met Office, Crown copyright.</li>
         <li>
-          Radar by <a href="https://www.rainviewer.com/">RainViewer</a>.
+          Radar by <a href="https://librewxr.net/">LibreWXR</a> (CC BY 4.0), with{' '}
+          <a href="https://www.rainviewer.com/">RainViewer</a> as fallback.
         </li>
         <li>
           Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, basemap by{' '}

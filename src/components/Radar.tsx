@@ -1,11 +1,22 @@
-// 3D radar: MapLibre GL JS (BSD) + free basemap + free DEM terrain +
-// RainViewer radar tiles draped over the terrain. Lazy-loaded from App
-// so MapLibre stays out of the initial bundle.
+// 3D radar: react-map-gl (MapLibre entry point) + free basemap + free
+// DEM terrain + HD radar tiles (LibreWXR, RainViewer fallback) draped
+// over the terrain.
+// Lazy-loaded from App so MapLibre stays out of the initial bundle.
 //
 // Basemap: OpenFreeMap "liberty" vector style in light theme; Esri dark
 // gray raster in dark theme (OpenFreeMap has no dark style). Terrain:
-// Mapterhorn terrarium DEM tiles (free). All keyless.
+// Mapterhorn terrarium DEM tiles (free), toggled with MapLibre's
+// TerrainControl via react-map-gl. All keyless.
 import { useEffect, useRef, useState } from 'react';
+import Map, {
+  AttributionControl,
+  Layer,
+  Marker,
+  NavigationControl,
+  Source,
+  TerrainControl,
+  type MapRef,
+} from 'react-map-gl/maplibre';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
@@ -22,8 +33,9 @@ interface Props {
 }
 
 const DEM_TILES = 'https://tiles.mapterhorn.com/{z}/{x}/{y}.webp';
+const TERRAIN = { source: 'dem', exaggeration: 1.3 };
 const ATTRIBUTION =
-  '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://openfreemap.org/">OpenFreeMap</a> · Terrain <a href="https://mapterhorn.com/attribution">Mapterhorn</a> · Radar <a href="https://www.rainviewer.com/">RainViewer</a>';
+  '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://openfreemap.org/">OpenFreeMap</a> · Terrain <a href="https://mapterhorn.com/attribution">Mapterhorn</a> · Radar <a href="https://librewxr.net/">LibreWXR</a> (CC BY 4.0)';
 
 function darkStyle(): maplibregl.StyleSpecification {
   return {
@@ -54,136 +66,49 @@ function darkStyle(): maplibregl.StyleSpecification {
 }
 
 export default function Radar({ place, theme, timezone, full }: Props) {
-  const mapEl = useRef<HTMLDivElement>(null);
-  const mapRef = useRef<maplibregl.Map | null>(null);
-  const markerRef = useRef<maplibregl.Marker | null>(null);
-  const framesRef = useRef<RadarFrames | null>(null);
-  const frameIdxRef = useRef(0);
-  const is3dRef = useRef(true);
-  const themeRef = useRef(theme);
-  themeRef.current = theme;
+  const mapRef = useRef<MapRef>(null);
   const [frames, setFrames] = useState<RadarFrames | null>(null);
   const [frameIdx, setFrameIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
+  // Terrain view on by default; TerrainControl toggles it on the map and
+  // onTerrain syncs this state so the controlled `terrain` prop (and
+  // theme switches, which reload the style) preserve the user's choice.
   const [is3d, setIs3d] = useState(true);
+  const is3dRef = useRef(true);
+  const [beforeId, setBeforeId] = useState<string | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
+  const framesRef = useRef<RadarFrames | null>(null);
 
-  const radarTileUrl = (data: RadarFrames, idx: number) => {
-    const frame = data.frames[Math.min(idx, data.frames.length - 1)];
-    return `${data.host}${frame.path}/256/{z}/{x}/{y}/2/1_1.png`;
-  };
-
-  // (Re)add DEM + hillshade + radar layers after every style load.
-  const addOverlays = (map: maplibregl.Map) => {
-    if (!map.getSource('dem')) {
-      map.addSource('dem', {
-        type: 'raster-dem',
-        tiles: [DEM_TILES],
-        encoding: 'terrarium',
-        tileSize: 512,
-        maxzoom: 15,
-        attribution: '© <a href="https://mapterhorn.com/attribution">Mapterhorn</a>',
-      });
-    }
-    // Insert overlays below labels: first symbol layer (liberty) or the
-    // Esri reference raster (dark style).
+  // Insert overlays below labels: first symbol layer (liberty) or the
+  // Esri reference raster (dark style). Recomputed as styles load.
+  const syncBeforeId = () => {
+    const map = mapRef.current?.getMap();
+    if (!map?.isStyleLoaded()) return;
     const layers = map.getStyle().layers ?? [];
-    const beforeId =
-      layers.find((l: { type: string }) => l.type === 'symbol')?.id ??
+    const next =
+      layers.find((l) => l.type === 'symbol')?.id ??
       (map.getLayer('esri-dark-ref') ? 'esri-dark-ref' : undefined);
-    if (!map.getLayer('hillshade')) {
-      map.addLayer(
-        {
-          id: 'hillshade',
-          type: 'hillshade',
-          source: 'dem',
-          paint: { 'hillshade-exaggeration': 0.5 },
-        },
-        beforeId,
-      );
-    }
-    const data = framesRef.current;
-    if (data && data.frames.length > 0 && !map.getSource('radar')) {
-      map.addSource('radar', {
-        type: 'raster',
-        tiles: [radarTileUrl(data, frameIdxRef.current)],
-        tileSize: 256,
-        maxzoom: 7,
-        attribution: 'Weather data by <a href="https://www.rainviewer.com/">RainViewer</a>',
-      });
-      map.addLayer(
-        {
-          id: 'radar',
-          type: 'raster',
-          source: 'radar',
-          paint: { 'raster-opacity': 0.65, 'raster-fade-duration': 0 },
-        },
-        beforeId,
-      );
-    }
-    if (is3dRef.current) {
-      map.setTerrain({ source: 'dem', exaggeration: 1.3 });
-    }
+    setBeforeId((prev) => (prev === next ? prev : next));
   };
 
-  // Create map once.
-  useEffect(() => {
-    if (!mapEl.current || mapRef.current) return;
-    const map = new maplibregl.Map({
-      container: mapEl.current,
-      style: themeRef.current === 'light' ? 'https://tiles.openfreemap.org/styles/liberty' : darkStyle(),
-      center: [place.lon, place.lat],
-      zoom: 8,
-      pitch: 50,
-      maxPitch: 70,
-      attributionControl: { compact: false, customAttribution: ATTRIBUTION },
-    });
-    mapRef.current = map;
-    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
-    const el = document.createElement('div');
-    el.className = 'nw-marker';
-    markerRef.current = new maplibregl.Marker({ element: el })
-      .setLngLat([place.lon, place.lat])
-      .addTo(map);
-    map.on('style.load', () => addOverlays(map));
-    map.on('load', () => addOverlays(map));
-    const ro = new ResizeObserver(() => map.resize());
-    ro.observe(mapEl.current);
-    return () => {
-      ro.disconnect();
-      map.remove();
-      mapRef.current = null;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Basemap follows theme.
-  const firstTheme = useRef(true);
-  useEffect(() => {
-    if (firstTheme.current) {
-      firstTheme.current = false;
-      return;
-    }
-    const map = mapRef.current;
-    if (!map) return;
-    map.setStyle(theme === 'light' ? 'https://tiles.openfreemap.org/styles/liberty' : darkStyle());
-    // style.load handler re-adds overlays + terrain.
-  }, [theme]);
-
-  // Recenter on location change.
+  // Recenter on location change (initialViewState covers first mount).
   const firstPlace = useRef(true);
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-    markerRef.current?.setLngLat([place.lon, place.lat]);
     if (firstPlace.current) {
       firstPlace.current = false;
       return;
     }
-    map.flyTo({ center: [place.lon, place.lat], zoom: Math.max(map.getZoom(), 8), duration: 900 });
+    const map = mapRef.current;
+    if (!map) return;
+    map.flyTo({
+      center: [place.lon, place.lat],
+      zoom: Math.max(map.getZoom(), 8),
+      duration: 900,
+    });
   }, [place]);
 
-  // Load RainViewer frames; refresh every 10 minutes.
+  // Load radar frames (LibreWXR HD + nowcast, RainViewer fallback);
+  // refresh every 10 minutes. Default to the latest observed frame.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
@@ -193,11 +118,8 @@ export default function Radar({ place, theme, timezone, full }: Props) {
         if (data.frames.length === 0) throw new Error('No radar frames available');
         framesRef.current = data;
         setFrames(data);
-        setFrameIdx(data.frames.length - 1);
-        frameIdxRef.current = data.frames.length - 1;
+        setFrameIdx(data.latestPastIdx);
         setError(null);
-        const map = mapRef.current;
-        if (map) { if (map.isStyleLoaded()) addOverlays(map); else map.once('idle', () => addOverlays(map)); }
       } catch {
         if (!cancelled) setError('Radar unavailable right now. The forecast is unaffected.');
       }
@@ -208,24 +130,7 @@ export default function Radar({ place, theme, timezone, full }: Props) {
       cancelled = true;
       window.clearInterval(id);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Show selected frame.
-  useEffect(() => {
-    frameIdxRef.current = frameIdx;
-    const map = mapRef.current;
-    if (!map || !frames || frames.frames.length === 0) return;
-    const src = map.getSource('radar') as maplibregl.RasterTileSource | undefined;
-    if (src) {
-      src.setTiles([radarTileUrl(frames, frameIdx)]);
-    } else if (map.isStyleLoaded()) {
-      addOverlays(map);
-    } else {
-      map.once('idle', () => addOverlays(map));
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [frames, frameIdx]);
 
   // Playback.
   useEffect(() => {
@@ -236,38 +141,134 @@ export default function Radar({ place, theme, timezone, full }: Props) {
     return () => window.clearInterval(id);
   }, [playing, frames]);
 
-  const toggle3d = () => {
-    const map = mapRef.current;
-    const next = !is3d;
-    setIs3d(next);
-    is3dRef.current = next;
-    if (!map) return;
-    if (next) {
-      if (map.getSource('dem')) map.setTerrain({ source: 'dem', exaggeration: 1.3 });
-      map.easeTo({ pitch: 50, duration: 700 });
-    } else {
-      map.setTerrain(null);
-      map.easeTo({ pitch: 0, bearing: 0, duration: 700 });
-    }
-  };
-
-  const frameTime = frames?.frames[Math.min(frameIdx, (frames?.frames.length ?? 1) - 1)]?.time;
-  const frameLabel = frameTime
-    ? new Date(frameTime * 1000).toLocaleTimeString('en-US', {
+  const frame =
+    frames && frames.frames.length > 0
+      ? frames.frames[Math.min(frameIdx, frames.frames.length - 1)]
+      : null;
+  const radarTiles =
+    frames && frame
+      ? [
+          `${frames.host}${frame.path}/${frames.tileSize}/{z}/{x}/{y}/${frames.colorScheme}/1_1.png`,
+        ]
+      : null;
+  const frameClock = frame
+    ? new Date(frame.time * 1000).toLocaleTimeString('en-US', {
         hour: 'numeric',
         minute: '2-digit',
         ...(timezone ? { timeZone: timezone } : {}),
       })
     : '--';
+  const latestPastTime = frames?.frames[frames.latestPastIdx]?.time;
+  const frameLabel =
+    frame && latestPastTime
+      ? frame.kind === 'nowcast'
+        ? `Forecast +${Math.round((frame.time - latestPastTime) / 60)}m · ${frameClock}`
+        : frame.time === latestPastTime
+          ? `Now · ${frameClock}`
+          : frameClock
+      : frameClock;
 
   return (
     <div>
       <div
-        ref={mapEl}
         className={`radar-map ${full ? 'full' : ''}`}
         role="img"
         aria-label={`3D weather radar map centered on ${place.name}`}
-      />
+      >
+        <Map
+          ref={mapRef}
+          initialViewState={{
+            longitude: place.lon,
+            latitude: place.lat,
+            zoom: 8,
+            pitch: 50,
+          }}
+          maxPitch={70}
+          mapStyle={
+            theme === 'light' ? 'https://tiles.openfreemap.org/styles/liberty' : darkStyle()
+          }
+          // Controlled terrain: null removes it (react-map-gl applies
+          // the prop on style/source load, so it survives theme swaps).
+          terrain={is3d ? TERRAIN : (null as unknown as undefined)}
+          attributionControl={false}
+          onLoad={(e) => {
+            syncBeforeId();
+            // react-map-gl has no onTerrain callback; TerrainControl
+            // toggles terrain on the map directly, so sync state (and
+            // pitch) from the map's own terrain event.
+            e.target.on('terrain', () => {
+              const next = !!e.target.getTerrain();
+              if (next === is3dRef.current) return;
+              is3dRef.current = next;
+              setIs3d(next);
+              e.target.easeTo(
+                next ? { pitch: 50, duration: 700 } : { pitch: 0, bearing: 0, duration: 700 },
+              );
+            });
+          }}
+          onStyleData={syncBeforeId}
+          onError={(e) => {
+            // LibreWXR tile failure: fall back to RainViewer once.
+            const err = e as unknown as { sourceId?: string };
+            if (err.sourceId === 'radar' && framesRef.current?.source === 'librewxr') {
+              framesRef.current = null;
+              fetchRadarFrames(undefined, true)
+                .then((data) => {
+                  if (data.frames.length === 0) return;
+                  framesRef.current = data;
+                  setFrames(data);
+                  setFrameIdx(data.latestPastIdx);
+                })
+                .catch(() => setError('Radar unavailable right now. The forecast is unaffected.'));
+            }
+          }}
+          style={{ width: '100%', height: '100%' }}
+        >
+          <NavigationControl position="top-right" visualizePitch />
+          <TerrainControl position="top-right" source="dem" exaggeration={1.3} />
+          <AttributionControl compact={false} customAttribution={ATTRIBUTION} />
+          <Source
+            id="dem"
+            type="raster-dem"
+            tiles={[DEM_TILES]}
+            encoding="terrarium"
+            tileSize={512}
+            maxzoom={15}
+            attribution='© <a href="https://mapterhorn.com/attribution">Mapterhorn</a>'
+          >
+            <Layer
+              id="hillshade"
+              type="hillshade"
+              beforeId={beforeId}
+              paint={{ 'hillshade-exaggeration': 0.5 }}
+            />
+          </Source>
+          {radarTiles && (
+            <Source
+              id="radar"
+              type="raster"
+              tiles={radarTiles}
+              tileSize={frames?.tileSize ?? 512}
+              maxzoom={frames?.maxZoom ?? 12}
+              attribution={
+                frames?.source === 'rainviewer'
+                  ? 'Weather data by <a href="https://www.rainviewer.com/">RainViewer</a>'
+                  : 'Radar by <a href="https://librewxr.net/">LibreWXR</a> (CC BY 4.0)'
+              }
+            >
+              <Layer
+                id="radar"
+                type="raster"
+                beforeId={beforeId}
+                paint={{ 'raster-opacity': 0.65, 'raster-fade-duration': 0 }}
+              />
+            </Source>
+          )}
+          <Marker longitude={place.lon} latitude={place.lat}>
+            <div className="nw-marker" />
+          </Marker>
+        </Map>
+      </div>
       {error ? (
         <p className="mt-3 text-[13px]" style={{ color: 'var(--muted-foreground)' }}>
           {error}
@@ -285,15 +286,6 @@ export default function Radar({ place, theme, timezone, full }: Props) {
             aria-label={playing ? 'Pause radar animation' : 'Play radar animation'}
           >
             {playing ? 'Pause' : 'Play'}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={toggle3d}
-            aria-pressed={is3d}
-            aria-label="Toggle 3D terrain"
-          >
-            {is3d ? '3D' : '2D'}
           </Button>
           <input
             type="range"

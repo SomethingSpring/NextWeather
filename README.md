@@ -19,8 +19,9 @@ decided yet; sitemap/OG URLs are placeholders until then.
   10-Day, Radar, Conditions, Air Quality, Sun & Moon, Alerts), search +
   saved locations in the sidebar. Lucide icons via npm, plus inline SVG
   weather icons (`src/components/icons.tsx`); no CDN icon packs.
-- MapLibre GL JS (lazy-loaded chunk) for the 3D radar: pitch + terrain
-  exaggeration 1.3, 2D/3D toggle, RainViewer frames draped over terrain
+- react-map-gl (MapLibre entry point, lazy-loaded chunk) for the 3D
+  radar: pitch + terrain exaggeration 1.3, TerrainControl toggle,
+  HD radar frames draped over terrain
 - Cloudflare Worker: static assets + SPA fallback + `/api/*`
   (`worker/index.ts`, `run_worker_first`), D1 `nextweather-history`
   (id `9c823bc4-d891-434b-a180-0f3bd1d4907a`, migrations in
@@ -36,11 +37,12 @@ decided yet; sitemap/OG URLs are placeholders until then.
 | --- | --- | --- |
 | [Open-Meteo](https://open-meteo.com/) | Forecast, hourly, daily, geocoding search, air quality | CC BY 4.0 attribution in footer. Free tier is non-commercial, ~10,000 calls/day fair use. Keep the site free/non-commercial or buy a plan before monetizing. |
 | [NWS api.weather.gov](https://www.weather.gov/documentation/services-web-API) | Active alerts by point | Public domain. US only. Browsers cannot set the requested User-Agent header, so a future Worker proxy should set it (see below). |
-| [RainViewer](https://www.rainviewer.com/api.html) | Radar tiles, past 2 hours | Free for personal/educational/small community use, attribution required (shown on map + footer). Max radar zoom 7 (layer uses `maxNativeZoom: 7`). LibreWXR is a drop-in alternative if limits bite. |
+| [LibreWXR](https://librewxr.net/) | HD radar tiles, past 2 hours + 1 hour nowcast | Public instance, RainViewer-v2-compatible metadata, 512px tiles to zoom 12, CC BY 4.0 attribution (map + footer). |
+| [RainViewer](https://www.rainviewer.com/api.html) | Radar fallback | Automatic fallback if LibreWXR metadata/tiles fail. Free tier caps zoom at 7 (blurry past that), attribution required. |
 | OpenFreeMap / OpenStreetMap | Light-theme vector basemap (`tiles.openfreemap.org/styles/liberty`) | Free, no key, no limits stated. Attribution on map + footer. |
 | Esri / OpenStreetMap | Dark-theme basemap (gray canvas base + reference labels) | OpenFreeMap has no dark style. Attribution on map + footer. |
 | Mapterhorn | Terrain DEM tiles (terrarium WebP) for 3D elevation + hillshade | Free, attribution on map + footer. |
-| MapLibre GL JS | 3D map renderer (BSD) | Lazy-loaded; worker runs from blob (CSP `worker-src blob:`). |
+| react-map-gl + MapLibre GL JS | 3D map renderer (MIT/BSD) | Lazy-loaded; worker runs from blob (CSP `worker-src blob:`). |
 | Zippopotam | US ZIP -> coordinates | Only for 5-digit ZIP searches. |
 | BigDataCloud | Reverse geocode for geolocation label | Only when the user grants location. Falls back to "Current location". |
 

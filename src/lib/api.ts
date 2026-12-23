@@ -277,15 +277,78 @@ export async function reverseGeocode(lat: number, lon: number): Promise<Place> {
   }
 }
 
-export interface RadarFrames {
-  host: string;
-  frames: Array<{ time: number; path: string }>;
+export interface RadarFrame {
+  time: number;
+  path: string;
+  kind: 'past' | 'nowcast';
 }
 
-export async function fetchRadarFrames(signal?: AbortSignal): Promise<RadarFrames> {
-  const raw = await getJson<{
-    host: string;
-    radar?: { past?: Array<{ time: number; path: string }>; nowcast?: Array<{ time: number; path: string }> };
-  }>('https://api.rainviewer.com/public/weather-maps.json', signal);
-  return { host: raw.host, frames: raw.radar?.past ?? [] };
+export interface RadarFrames {
+  host: string;
+  frames: RadarFrame[];
+  /** Index of the most recent observed (past) frame; default view. */
+  latestPastIdx: number;
+  source: 'librewxr' | 'rainviewer';
+  tileSize: 256 | 512;
+  /** Native tile zoom cap (MapLibre source maxzoom). */
+  maxZoom: number;
+  colorScheme: number;
+}
+
+interface RadarMetadata {
+  host: string;
+  radar?: {
+    past?: Array<{ time: number; path: string }>;
+    nowcast?: Array<{ time: number; path: string }>;
+  };
+}
+
+// HD radar: LibreWXR's public instance serves RainViewer-v2-compatible
+// metadata with 512px tiles to zoom 12 plus 1h nowcast (CC-BY-4.0).
+// RainViewer free tier caps zoom at 7, so it is the automatic fallback
+// if LibreWXR metadata or tiles fail.
+export async function fetchRadarFrames(
+  signal?: AbortSignal,
+  forceRainViewer = false,
+): Promise<RadarFrames> {
+  if (!forceRainViewer) {
+    try {
+      const raw = await getJson<RadarMetadata>(
+        'https://api.librewxr.net/public/weather-maps.json',
+        signal,
+      );
+      const past = (raw.radar?.past ?? []).map((f) => ({ ...f, kind: 'past' as const }));
+      const nowcast = (raw.radar?.nowcast ?? []).map((f) => ({
+        ...f,
+        kind: 'nowcast' as const,
+      }));
+      if (past.length === 0) throw new Error('No LibreWXR frames');
+      return {
+        host: raw.host,
+        frames: [...past, ...nowcast],
+        latestPastIdx: past.length - 1,
+        source: 'librewxr',
+        tileSize: 512,
+        maxZoom: 12,
+        colorScheme: 2, // Universal Blue
+      };
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      // fall through to RainViewer
+    }
+  }
+  const raw = await getJson<RadarMetadata>(
+    'https://api.rainviewer.com/public/weather-maps.json',
+    signal,
+  );
+  const past = (raw.radar?.past ?? []).map((f) => ({ ...f, kind: 'past' as const }));
+  return {
+    host: raw.host,
+    frames: past,
+    latestPastIdx: Math.max(0, past.length - 1),
+    source: 'rainviewer',
+    tileSize: 256,
+    maxZoom: 7,
+    colorScheme: 2,
+  };
 }
