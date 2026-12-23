@@ -120,7 +120,18 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   lags ~6 days; recent days are excluded until final, never overwritten
   by partial data (upsert guard on provisional/fetched_at).
 - `GET /api/summary?lat&lon&name`: server fetches forecast facts,
-  prompts Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`) to use
+  prompts Workers AI (`@cf/ibm-granite/granite-4.0-h-micro`) to use
   only those numbers, caches in D1 by location + hour/facts hash so
-  repeat views cost 0 neurons. Per-IP rate limits; any AI failure
-  returns fallback and the client keeps the rule-based summary.
+  repeat views cost 0 neurons (model is part of the cache key).
+  Per-IP rate limits; any AI failure returns fallback and the client
+  keeps the rule-based summary. UI: folded into the Overview hero
+  "Next 24 hours" box with a Sparkles icon, no separate card.
+
+## UK alerts (2026-12-23)
+
+- UK coords route to `GET /api/alerts-uk?lat&lon`: Worker fetches the
+  Met Office keyless regional RSS feed (region by coarse bounding box,
+  `src/lib/uk-alerts.ts`), edge-cached ~10 min, yellow/amber/red mapped
+  to Moderate/Severe/Extreme. Regional warnings, not street-level;
+  precise polygons would need a Met Office DataHub NSWWS API key.
+  US coords keep NWS; elsewhere an honest not-covered state.

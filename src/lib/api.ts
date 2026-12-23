@@ -1,4 +1,5 @@
 // Client-side data fetching. All sources are free and keyless.
+import { isUkCoords } from './uk-alerts';
 // Forecast data is requested in imperial units; metric display converts
 // client-side (see weather.ts).
 
@@ -176,7 +177,21 @@ export async function fetchAirQuality(place: Place, signal?: AbortSignal): Promi
   };
 }
 
-export async function fetchAlerts(place: Place, signal?: AbortSignal): Promise<WeatherAlert[]> {
+export type AlertsSource = 'nws' | 'metoffice' | 'none';
+
+export async function fetchAlerts(
+  place: Place,
+  signal?: AbortSignal,
+): Promise<{ alerts: WeatherAlert[]; source: AlertsSource }> {
+  if (isUkCoords(place.lat, place.lon)) {
+    const raw = await getJson<{ alerts?: WeatherAlert[] }>(
+      `/api/alerts-uk?lat=${place.lat}&lon=${place.lon}`,
+      signal,
+    );
+    return { alerts: raw.alerts ?? [], source: 'metoffice' };
+  }
+  const inUs = place.lat >= 18 && place.lat <= 72 && place.lon >= -172 && place.lon <= -66;
+  if (!inUs) return { alerts: [], source: 'none' };
   const url = `https://api.weather.gov/alerts/active?point=${place.lat.toFixed(4)},${place.lon.toFixed(4)}`;
   const raw = await getJson<{
     features?: Array<{
@@ -184,7 +199,7 @@ export async function fetchAlerts(place: Place, signal?: AbortSignal): Promise<W
       properties: Record<string, string | null> & { parameters?: Record<string, string[]> };
     }>;
   }>(url, signal);
-  return (raw.features ?? []).map((f) => ({
+  return { source: 'nws' as const, alerts: (raw.features ?? []).map((f) => ({
     id: f.id,
     event: f.properties.event ?? 'Weather alert',
     headline: f.properties.headline ?? '',
@@ -199,7 +214,7 @@ export async function fetchAlerts(place: Place, signal?: AbortSignal): Promise<W
     description: f.properties.description ?? '',
     instruction: f.properties.instruction ?? null,
     senderName: f.properties.senderName ?? 'National Weather Service',
-  }));
+  })) };
 }
 
 interface GeocodeResult {

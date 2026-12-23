@@ -32,6 +32,7 @@ import {
   type AirQuality,
   type Forecast,
   type Place,
+  type AlertsSource,
   type WeatherAlert,
 } from './lib/api';
 import {
@@ -85,6 +86,8 @@ import {
 } from '@/components/ui/sidebar';
 
 const Radar = lazy(() => import('./components/Radar'));
+const HistoryChart = lazy(() => import('./components/HistoryChart'));
+const HourlyChart = lazy(() => import('./components/HourlyChart'));
 
 type ThemePref = 'dark' | 'light' | 'system';
 type View = 'overview' | 'hourly' | 'daily' | 'radar' | 'conditions' | 'air' | 'sunmoon' | 'alerts' | 'history';
@@ -164,6 +167,7 @@ interface CachedBundle {
   forecast: Forecast;
   aqi: AirQuality | null;
   alerts: WeatherAlert[] | null;
+  alertsSource?: AlertsSource;
 }
 
 export default function App() {
@@ -197,6 +201,7 @@ export default function App() {
   const [aqi, setAqi] = useState<AirQuality | null>(null);
   const [alerts, setAlerts] = useState<WeatherAlert[] | null>(null);
   const [alertsUnavailable, setAlertsUnavailable] = useState(false);
+  const [alertsSource, setAlertsSource] = useState<AlertsSource>('nws');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
@@ -291,6 +296,7 @@ export default function App() {
       setForecast(cached.forecast);
       setAqi(cached.aqi);
       setAlerts(cached.alerts);
+      if (cached.alertsSource) setAlertsSource(cached.alertsSource);
       setFetchedAt(cached.fetchedAt);
       setStale(true);
     }
@@ -305,15 +311,17 @@ export default function App() {
       if (fc.status === 'rejected') throw fc.reason;
       const now = Date.now();
       const nextAqi = aq.status === 'fulfilled' ? aq.value : null;
-      const nextAlerts = al.status === 'fulfilled' ? al.value : null;
+      const nextAlerts = al.status === 'fulfilled' ? al.value.alerts : null;
+      const nextSource: AlertsSource = al.status === 'fulfilled' ? al.value.source : 'nws';
       setForecast(fc.value);
       setAqi(nextAqi);
       setAlerts(nextAlerts);
       setAlertsUnavailable(al.status === 'rejected');
+      setAlertsSource(nextSource);
       setFetchedAt(now);
       setStale(false);
       setError(null);
-      save(cacheKey, { fetchedAt: now, forecast: fc.value, aqi: nextAqi, alerts: nextAlerts } satisfies CachedBundle);
+      save(cacheKey, { fetchedAt: now, forecast: fc.value, aqi: nextAqi, alerts: nextAlerts, alertsSource: nextSource } satisfies CachedBundle);
     } catch (err) {
       if (controller.signal.aborted) return;
       if (cached) {
@@ -437,6 +445,7 @@ export default function App() {
                 <AlertsBanner
                   alerts={alerts}
                   unavailable={alertsUnavailable}
+                  source={alertsSource}
                   place={place}
                   fetchedAt={fetchedAt}
                   loading={loading && !forecast}
@@ -471,6 +480,7 @@ export default function App() {
                   aqi={aqi}
                   alerts={alerts}
                   alertsUnavailable={alertsUnavailable}
+                  alertsSource={alertsSource}
                   units={units}
                   theme={theme}
                   stale={stale}
@@ -828,6 +838,7 @@ function AlertDetailSheet({
 function AlertsBanner({
   alerts,
   unavailable,
+  source = 'nws',
   place,
   fetchedAt,
   loading,
@@ -836,6 +847,7 @@ function AlertsBanner({
 }: {
   alerts: WeatherAlert[] | null;
   unavailable: boolean;
+  source?: AlertsSource;
   place: Place;
   fetchedAt: number | null;
   loading: boolean;
@@ -855,8 +867,10 @@ function AlertsBanner({
       <div className="alert sev-unknown" role="status">
         <AlertIcon />
         <span>
-          <b>Alerts unavailable</b> for {place.name} right now. National Weather Service alerts cover the US only;
-          check weather.gov for official warnings.
+          <b>Alerts unavailable</b> for {place.name} right now.{' '}
+          {source === 'metoffice'
+            ? 'Check metoffice.gov.uk for official warnings.'
+            : 'National Weather Service alerts cover the US only; check weather.gov for official warnings.'}
         </span>
       </div>
     );
@@ -869,8 +883,17 @@ function AlertsBanner({
           <CheckIcon />
         </span>
         <span>
-          <b>No active alerts</b> for {place.name}. National Weather Service
-          {checked ? ` checked ${checked}` : ''}.
+          {source === 'none' ? (
+            <>
+              <b>Alerts not available</b> for {place.name}. NextWeather covers US (National Weather Service) and UK
+              (Met Office) warnings.
+            </>
+          ) : (
+            <>
+              <b>No active alerts</b> for {place.name}. {source === 'metoffice' ? 'Met Office' : 'National Weather Service'}
+              {checked ? ` checked ${checked}` : ''}.
+            </>
+          )}
         </span>
       </div>
     );
@@ -1016,6 +1039,7 @@ interface ViewProps {
   aqi: AirQuality | null;
   alerts: WeatherAlert[] | null;
   alertsUnavailable: boolean;
+  alertsSource: AlertsSource;
   units: Units;
   theme: 'dark' | 'light';
   stale: boolean;
@@ -1106,6 +1130,7 @@ function Views(props: ViewProps) {
             <AlertsBanner
               alerts={props.alerts}
               unavailable={props.alertsUnavailable}
+              source={props.alertsSource}
               place={place}
               fetchedAt={props.fetchedAt}
               loading={false}
@@ -1113,11 +1138,24 @@ function Views(props: ViewProps) {
               detailed
             />
             <p className="text-[12.5px] text-muted-foreground">
-              Official warnings come from the National Weather Service. Not for life-safety decisions; check{' '}
-              <a href="https://www.weather.gov/" target="_blank" rel="noreferrer" className="underline">
-                weather.gov
-              </a>{' '}
-              and follow local guidance.
+              {props.alertsSource === 'metoffice' ? (
+                <>
+                  Official warnings come from the Met Office (Crown copyright), by region. Not for life-safety
+                  decisions; check{' '}
+                  <a href="https://www.metoffice.gov.uk/weather/warnings-and-advice/uk-warnings" target="_blank" rel="noreferrer" className="underline">
+                    metoffice.gov.uk
+                  </a>{' '}
+                  and follow local guidance.
+                </>
+              ) : (
+                <>
+                  Official warnings come from the National Weather Service. Not for life-safety decisions; check{' '}
+                  <a href="https://www.weather.gov/" target="_blank" rel="noreferrer" className="underline">
+                    weather.gov
+                  </a>{' '}
+                  and follow local guidance.
+                </>
+              )}
             </p>
           </SectionCard>
           {hero}
@@ -1134,7 +1172,6 @@ function Views(props: ViewProps) {
       return (
         <main className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
           <div className="md:col-span-2">{hero}</div>
-          <div className="md:col-span-2"><AiSummaryCard place={place} /></div>
           <div className="md:col-span-2">{hourly}</div>
           <div className="md:col-span-2">{conditions}</div>
           {radarCard(false)}
@@ -1175,6 +1212,7 @@ function HeroCard({ place, forecast: f, units, stale, loading, fetchedAt }: View
   const info = weatherCodeInfo(cur.weather_code, cur.is_day === 1);
   const today = dateLabel(f.daily.time[0]);
   const { summary } = useDerived(f, units);
+  const aiSummary = useAiSummary(place);
   const tzAbbr = useMemo(() => {
     try {
       const parts = new Intl.DateTimeFormat('en-US', { timeZone: f.timezone, timeZoneName: 'short' }).formatToParts(
@@ -1224,8 +1262,16 @@ function HeroCard({ place, forecast: f, units, stale, loading, fetchedAt }: View
             <WeatherIcon kind={info.icon} size={110} strokeWidth={1.3} />
           </div>
         </div>
-        <div className="mt-3.5 rounded-xl border bg-secondary px-3.5 py-3 text-sm">
-          <b style={{ color: 'var(--sky)' }}>Next 24 hours:</b> {summary}
+        <div className="mt-3.5 flex gap-2 rounded-xl border bg-secondary px-3.5 py-3 text-sm">
+          <Sparkles className="mt-0.5 size-4 shrink-0" style={{ color: 'var(--sky)' }} />
+          <div>
+            <b style={{ color: 'var(--sky)' }}>Next 24 hours:</b> {aiSummary ?? summary}
+            {aiSummary && (
+              <div className="mt-1 text-[12px] text-muted-foreground">
+                AI summary, can make mistakes; check NWS for warnings.
+              </div>
+            )}
+          </div>
         </div>
       </CardContent>
     </Card>
@@ -1256,7 +1302,20 @@ function HourlyCard({ forecast: f, units }: { forecast: Forecast; units: Units }
           );
         })}
       </div>
-      <TempChart temps={summaryHours.map((h) => h.tempF)} probs={summaryHours.map((h) => h.precipProb)} />
+      <Suspense fallback={<Skeleton style={{ height: 220 }} />}>
+        <HourlyChart
+          units={units}
+          hours={summaryHours.map((h, k) => ({
+            time: h.time,
+            label: k === 0 ? 'Now' : hourLabel(h.time),
+            tempF: h.tempF,
+            feelsF: f.hourly.apparent_temperature[nowIdx + k],
+            precipProb: h.precipProb,
+            weatherCode: h.weatherCode,
+            isDay: (f.hourly.is_day[nowIdx + k] ?? 1) === 1,
+          }))}
+        />
+      </Suspense>
     </SectionCard>
   );
 }
@@ -1319,37 +1378,6 @@ function Detail({ k, v, s }: { k: string; v: string; s: string }) {
       <div className="mt-1 break-words text-[19px] font-bold">{v}</div>
       <div className="text-xs text-muted-foreground">{s}</div>
     </div>
-  );
-}
-
-function TempChart({ temps, probs }: { temps: Array<number | null>; probs: Array<number | null> }) {
-  const vals = temps.filter((t): t is number => t != null);
-  if (vals.length < 2) return null;
-  const min = Math.min(...vals);
-  const max = Math.max(...vals);
-  const span = Math.max(1, max - min);
-  const W = 720;
-  const H = 90;
-  const points = temps
-    .map((t, i) => {
-      if (t == null) return null;
-      const x = 20 + (i / (temps.length - 1)) * (W - 40);
-      const y = 14 + (1 - (t - min) / span) * 48;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .filter(Boolean)
-    .join(' ');
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={90} preserveAspectRatio="none" aria-hidden="true" className="mt-2.5">
-      {probs.map((p, i) => {
-        if (p == null || p <= 0) return null;
-        const x = 20 + (i / (temps.length - 1)) * (W - 40);
-        const h = (p / 100) * 22;
-        return <rect key={i} x={x - 7} y={H - h} width={14} height={h} fill="#38bdf8" opacity={0.35} rx={2} />;
-      })}
-      <polygon points={`${points} ${W - 20},${H} 20,${H}`} fill="#38bdf8" opacity={0.1} />
-      <polyline points={points} fill="none" stroke="#38bdf8" strokeWidth={2.5} strokeLinejoin="round" />
-    </svg>
   );
 }
 
@@ -1690,7 +1718,7 @@ function TermsPage() {
         <li>
           Forecast and air-quality data by <a href="https://open-meteo.com/">Open-Meteo</a> (CC BY 4.0).
         </li>
-        <li>Alerts by the National Weather Service / NOAA (public domain).</li>
+        <li>US alerts by the National Weather Service / NOAA (public domain). UK warnings by the Met Office, Crown copyright.</li>
         <li>
           Radar by <a href="https://www.rainviewer.com/">RainViewer</a>.
         </li>
@@ -1707,55 +1735,33 @@ function TermsPage() {
   );
 }
 
-function AiSummaryCard({ place }: { place: Place }) {
-  const [summary, setSummary] = useState<string | null>(null);
-  const [state, setState] = useState<'loading' | 'ready' | 'fallback'>('loading');
+// AI summary folded into the hero box: rule-based text shows immediately,
+// Granite summary replaces it in place when loaded; failure keeps rule-based.
+const aiSummaryCache = new Map<string, string | null>();
+function useAiSummary(place: Place): string | null {
+  const key = `${place.lat},${place.lon}`;
+  const [summary, setSummary] = useState<string | null>(() => aiSummaryCache.get(key) ?? null);
   useEffect(() => {
+    if (aiSummaryCache.has(key)) {
+      setSummary(aiSummaryCache.get(key) ?? null);
+      return;
+    }
     let cancelled = false;
-    setState('loading');
-    setSummary(null);
-    const q = new URLSearchParams({
-      lat: String(place.lat),
-      lon: String(place.lon),
-      name: chipLabel(place),
-    });
+    const q = new URLSearchParams({ lat: String(place.lat), lon: String(place.lon), name: chipLabel(place) });
     fetch(`/api/summary?${q}`)
       .then((r) => r.json())
       .then((data: { summary?: string | null }) => {
-        if (cancelled) return;
-        if (data.summary) {
-          setSummary(data.summary);
-          setState('ready');
-        } else {
-          setState('fallback');
-        }
+        aiSummaryCache.set(key, data.summary ?? null);
+        if (!cancelled) setSummary(data.summary ?? null);
       })
       .catch(() => {
-        if (!cancelled) setState('fallback');
+        aiSummaryCache.set(key, null);
       });
     return () => {
       cancelled = true;
     };
-  }, [place]);
-
-  if (state === 'fallback') return null; // rule-based summary in hero stands
-  return (
-    <SectionCard title="AI summary">
-      {state === 'loading' ? (
-        <Skeleton style={{ height: 44 }} />
-      ) : (
-        <>
-          <p className="flex gap-2 text-[15px] leading-relaxed">
-            <Sparkles className="mt-0.5 size-4 shrink-0" style={{ color: 'var(--sky)' }} />
-            <span>{summary}</span>
-          </p>
-          <p className="mt-2 text-[12px] text-muted-foreground">
-            AI summary, can make mistakes; check NWS for warnings.
-          </p>
-        </>
-      )}
-    </SectionCard>
-  );
+  }, [key, place]);
+  return summary;
 }
 
 interface HistoryResponse {
@@ -1845,7 +1851,9 @@ function HistoryView({ place, units }: { place: Place; units: Units }) {
       )}
       {data && data.days.length > 0 && (
         <>
-          <HistoryChart days={data.days} />
+          <Suspense fallback={<Skeleton style={{ height: 280 }} />}>
+            <HistoryChart days={data.days} units={units} />
+          </Suspense>
           <div className="mt-3 grid grid-cols-2 gap-2.5 md:grid-cols-4">
             <Detail
               k="Record high"
@@ -1868,53 +1876,8 @@ function HistoryView({ place, units }: { place: Place; units: Units }) {
               s={`snow ${formatPrecip(data.stats.totalSnowIn, units)} · ${data.stats.wetDays} wet days`}
             />
           </div>
-          <p className="mt-3 text-[12px] text-muted-foreground">
-            {data.source}. {data.note} Stored in D1 keyed by this location's coordinate grid cell (
-            {data.location.gridKey}), never by name.
-          </p>
         </>
       )}
     </SectionCard>
-  );
-}
-
-function HistoryChart({ days }: { days: HistoryResponse['days'] }) {
-  const W = 720;
-  const H = 200;
-  const temps = days.flatMap((d) => [d.tmaxF, d.tminF]).filter((v): v is number => v != null);
-  if (temps.length < 2) return null;
-  const min = Math.min(...temps);
-  const max = Math.max(...temps);
-  const span = Math.max(1, max - min);
-  const maxPrecip = Math.max(0.1, ...days.map((d) => d.precipIn ?? 0));
-  const x = (i: number) => 24 + (i / Math.max(1, days.length - 1)) * (W - 48);
-  const y = (v: number) => 16 + (1 - (v - min) / span) * 130;
-  const line = (key: 'tmaxF' | 'tminF') =>
-    days
-      .map((d, i) => (d[key] != null ? `${x(i).toFixed(1)},${y(d[key] as number).toFixed(1)}` : null))
-      .filter(Boolean)
-      .join(' ');
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="Historical temperature range and precipitation chart">
-      {days.map((d, i) => {
-        const p = d.precipIn ?? 0;
-        if (p <= 0) return null;
-        const h = (p / maxPrecip) * 36;
-        return (
-          <rect key={d.date} x={x(i) - 2} y={H - 18 - h} width={4} height={h} fill="#38bdf8" opacity={0.45} rx={1} />
-        );
-      })}
-      <polyline points={line('tmaxF')} fill="none" stroke="#fbbf24" strokeWidth={2} strokeLinejoin="round" />
-      <polyline points={line('tminF')} fill="none" stroke="#38bdf8" strokeWidth={2} strokeLinejoin="round" />
-      <text x={24} y={12} fontSize={11} fill="var(--muted-foreground)">
-        High {Math.round(max)}°F
-      </text>
-      <text x={24} y={H - 4} fontSize={11} fill="var(--muted-foreground)">
-        {days[0].date}
-      </text>
-      <text x={W - 24} y={H - 4} fontSize={11} textAnchor="end" fill="var(--muted-foreground)">
-        {days[days.length - 1].date} · low {Math.round(min)}°F · bars = precip
-      </text>
-    </svg>
   );
 }

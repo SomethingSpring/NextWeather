@@ -10,6 +10,7 @@ import {
   summaryCacheKey,
   type HistoryDay,
 } from '../src/lib/history';
+import { parseMetOfficeRss, regionForCoords } from '../src/lib/uk-alerts';
 
 interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> };
@@ -28,7 +29,9 @@ interface D1Statement {
   run: () => Promise<unknown>;
 }
 
-const MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
+// IBM Granite 4.0 H Micro: smallest/cheapest catalog model that writes a
+// clean 2-3 sentence summary ($0.017/M input, $0.112/M output tokens).
+const MODEL = '@cf/ibm-granite/granite-4.0-h-micro';
 const ARCHIVE_LAG_DAYS = 6; // ERA5 archive is ~5 days behind; stay final-only
 const SEEDED = [
   { name: 'Lakewood, CO', lat: 39.7047, lon: -105.0814 },
@@ -277,7 +280,8 @@ async function handleSummary(env: Env, url: URL): Promise<Response> {
     tomorrowHighF: fc.daily.temperature_2m_max?.[1] ?? null,
     tomorrowLowF: fc.daily.temperature_2m_min?.[1] ?? null,
   };
-  const cacheKey = summaryCacheKey(JSON.stringify(facts), Date.now());
+  // Model in the key: switching models never serves a stale summary.
+  const cacheKey = summaryCacheKey(`${MODEL}|${JSON.stringify(facts)}`, Date.now());
   const cached = await env.DB.prepare(
     'SELECT summary, model, created_at FROM ai_summaries WHERE location_id = ? AND cache_key = ?',
   )
@@ -292,14 +296,16 @@ async function handleSummary(env: Env, url: URL): Promise<Response> {
         {
           role: 'system',
           content:
-            'You write a terse plain-English weather summary for a dashboard. Use ONLY the numbers in the facts JSON; never invent or estimate other numbers. 2-3 short sentences, no preamble, no bullet list, no em dashes. Mention precip/snow timing only if the facts support it.',
+            'Write a weather summary in 2-3 short sentences. Use ONLY numbers from the facts JSON; never invent numbers. Plain English, no preamble, no bullets, no em dashes. Cover current conditions, the next 24 hours high/low, and precip or snow only if the facts show it.',
         },
         { role: 'user', content: `Facts: ${JSON.stringify(facts)}` },
       ],
-      max_tokens: 160,
+      max_tokens: 110,
       temperature: 0.3,
-    })) as { response?: string };
-    const summary = out.response?.trim();
+    })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+    // Workers AI models differ: some return {response}, chat models may
+    // return OpenAI-style choices. Handle both (Granite included).
+    const summary = (out.response ?? out.choices?.[0]?.message?.content)?.trim();
     if (!summary) throw new Error('empty AI response');
     await env.DB.prepare(
       `INSERT OR IGNORE INTO ai_summaries (location_id, cache_key, summary, model, created_at)
@@ -318,6 +324,35 @@ async function handleSummary(env: Env, url: URL): Promise<Response> {
   }
 }
 
+
+async function handleUkAlerts(url: URL): Promise<Response> {
+  const lat = Number(url.searchParams.get('lat'));
+  const lon = Number(url.searchParams.get('lon'));
+  const region = regionForCoords(lat, lon);
+  if (!region) return json({ alerts: [], region: null, source: 'Met Office' });
+  const feedUrl = `https://www.metoffice.gov.uk/public/data/PWSCache/WarningsRSS/Region/${region.code}`;
+  // Cache the RSS ~10 minutes at the edge; warnings update a few times a day.
+  const cache = (caches as unknown as { default: Cache }).default;
+  const cacheKey = new Request(feedUrl);
+  let xml: string | null = null;
+  const hit = await cache.match(cacheKey).catch(() => undefined);
+  if (hit) xml = await hit.text();
+  if (!xml) {
+    const res = await fetch(feedUrl, { headers: { 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' } });
+    if (!res.ok) return json({ error: `Met Office feed ${res.status}` }, 502);
+    xml = await res.text();
+    await cache
+      .put(cacheKey, new Response(xml, { headers: { 'cache-control': 'public, max-age=600', 'content-type': 'application/rss+xml' } }))
+      .catch(() => undefined);
+  }
+  return json({
+    alerts: parseMetOfficeRss(xml, region),
+    region,
+    source: 'Met Office',
+    attribution: 'Met Office, Crown copyright',
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -329,6 +364,7 @@ export default {
       try {
         if (url.pathname === '/api/history') return await handleHistory(env, url);
         if (url.pathname === '/api/summary') return await handleSummary(env, url);
+        if (url.pathname === '/api/alerts-uk') return await handleUkAlerts(url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch (err) {
