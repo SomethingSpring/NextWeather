@@ -83,7 +83,13 @@ export interface WeatherAlert {
   headline: string;
   severity: string;
   urgency: string;
+  certainty?: string;
+  /** Message expiry; `ends` is when the event itself ends. */
   expires: string | null;
+  ends?: string | null;
+  onset?: string | null;
+  areaDesc?: string;
+  parameters?: Record<string, string[]>;
   description: string;
   instruction: string | null;
   senderName: string;
@@ -173,7 +179,10 @@ export async function fetchAirQuality(place: Place, signal?: AbortSignal): Promi
 export async function fetchAlerts(place: Place, signal?: AbortSignal): Promise<WeatherAlert[]> {
   const url = `https://api.weather.gov/alerts/active?point=${place.lat.toFixed(4)},${place.lon.toFixed(4)}`;
   const raw = await getJson<{
-    features?: Array<{ id: string; properties: Record<string, string | null> }>;
+    features?: Array<{
+      id: string;
+      properties: Record<string, string | null> & { parameters?: Record<string, string[]> };
+    }>;
   }>(url, signal);
   return (raw.features ?? []).map((f) => ({
     id: f.id,
@@ -181,7 +190,12 @@ export async function fetchAlerts(place: Place, signal?: AbortSignal): Promise<W
     headline: f.properties.headline ?? '',
     severity: f.properties.severity ?? 'Unknown',
     urgency: f.properties.urgency ?? '',
-    expires: f.properties.expires ?? f.properties.ends ?? null,
+    certainty: f.properties.certainty ?? '',
+    expires: f.properties.expires ?? null,
+    ends: f.properties.ends ?? null,
+    onset: f.properties.onset ?? f.properties.effective ?? null,
+    areaDesc: f.properties.areaDesc ?? '',
+    parameters: f.properties.parameters ?? {},
     description: f.properties.description ?? '',
     instruction: f.properties.instruction ?? null,
     senderName: f.properties.senderName ?? 'National Weather Service',

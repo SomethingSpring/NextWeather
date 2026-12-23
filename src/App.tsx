@@ -62,6 +62,8 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { parseAlerts, type ParsedAlert } from './lib/alerts';
 import {
   Sidebar,
   SidebarContent,
@@ -735,6 +737,94 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
   );
 }
 
+function AlertDetailSheet({
+  alert,
+  onClose,
+}: {
+  alert: ParsedAlert | null;
+  onClose: () => void;
+}) {
+  const [showRaw, setShowRaw] = useState(false);
+  return (
+    <Sheet
+      open={alert !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          setShowRaw(false);
+          onClose();
+        }
+      }}
+    >
+      <SheetContent side="right" className="flex w-full flex-col sm:max-w-md">
+        {alert && (
+          <>
+            <SheetHeader>
+              <SheetTitle className="flex items-center gap-2">
+                <span style={{ color: 'var(--warn)' }}>
+                  <AlertIcon />
+                </span>
+                {alert.event}
+              </SheetTitle>
+              <SheetDescription>{alert.summaryLine}</SheetDescription>
+            </SheetHeader>
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-6 text-[13.5px]">
+              {alert.facts.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {alert.facts.map((fact) => (
+                    <Badge key={fact} variant="secondary">
+                      {fact}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {alert.sections.map((s) => (
+                <div key={s.label}>
+                  <div className="nw-label" style={{ marginBottom: 4 }}>
+                    {s.label}
+                  </div>
+                  <p className="text-muted-foreground">
+                    {s.text}
+                    {s.truncated ? '…' : ''}
+                  </p>
+                </div>
+              ))}
+              {alert.instruction && (
+                <div className="rounded-lg border border-border bg-muted/40 p-3">
+                  <div className="nw-label" style={{ marginBottom: 4 }}>
+                    What to do
+                  </div>
+                  <p>{alert.instruction}</p>
+                </div>
+              )}
+              <button
+                type="button"
+                className="text-[12.5px] underline"
+                onClick={() => setShowRaw((v) => !v)}
+              >
+                {showRaw ? 'Hide full NWS text' : 'Full NWS text'}
+              </button>
+              {showRaw && (
+                <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-border p-3 text-[11.5px] text-muted-foreground">
+                  {[alert.raw.headline, alert.raw.description, alert.raw.instruction]
+                    .filter(Boolean)
+                    .join('\n\n')}
+                </pre>
+              )}
+              <p className="text-[12px] text-muted-foreground">
+                Issued by {alert.senderName}. Not for life-safety decisions; check{' '}
+                <a href="https://www.weather.gov/" target="_blank" rel="noreferrer" className="underline">
+                  weather.gov
+                </a>{' '}
+                and follow official guidance.
+              </p>
+            </div>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
+
 function AlertsBanner({
   alerts,
   unavailable,
@@ -742,6 +832,7 @@ function AlertsBanner({
   fetchedAt,
   loading,
   timezone,
+  detailed = false,
 }: {
   alerts: WeatherAlert[] | null;
   unavailable: boolean;
@@ -749,7 +840,13 @@ function AlertsBanner({
   fetchedAt: number | null;
   loading: boolean;
   timezone?: string;
+  detailed?: boolean;
 }) {
+  const [selected, setSelected] = useState<ParsedAlert | null>(null);
+  const parsed = useMemo(
+    () => (alerts ? parseAlerts(alerts, timezone) : []),
+    [alerts, timezone],
+  );
   if (loading) return <Skeleton style={{ height: 44, marginBottom: 14 }} />;
   const checked = fetchedAt ? clockInZone(fetchedAt, timezone) : null;
 
@@ -779,31 +876,105 @@ function AlertsBanner({
     );
   }
 
+  // Sections/instructions shared by a combined product render once.
+  const sharedBlocks: Array<{ key: string; events: string; sections: ParsedAlert['sections']; instruction: string | null }> = [];
+  if (detailed) {
+    const byGroup = new Map<string, ParsedAlert[]>();
+    for (const a of parsed) {
+      if (a.groupId) byGroup.set(a.groupId, [...(byGroup.get(a.groupId) ?? []), a]);
+    }
+    for (const [groupId, members] of byGroup) {
+      sharedBlocks.push({
+        key: groupId,
+        events: members.map((m) => m.event).join(', '),
+        sections: members[0].sections.filter((s) => s.shared),
+        instruction: members[0].instructionShared ? members[0].instruction : null,
+      });
+    }
+  }
+
   return (
     <div>
-      {alerts.map((a) => (
+      {parsed.map((a) => (
         <div key={a.id} className={`alert sev-${a.severity.toLowerCase()}`} role="alert">
           <span style={{ color: 'var(--warn)' }}>
             <AlertIcon />
           </span>
-          <details className="min-w-0 flex-1">
-            <summary className="cursor-pointer">
-              <b>{a.event}</b>
-              {a.headline ? ` - ${a.headline}` : ''}
-              {a.expires
-                ? ` Until ${new Date(a.expires).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}.`
-                : ''}
-            </summary>
-            {a.description && <p className="mt-2 whitespace-pre-wrap">{a.description}</p>}
-            {a.instruction && (
-              <p className="mt-2 whitespace-pre-wrap">
-                <b>What to do:</b> {a.instruction}
-              </p>
+          <div className="min-w-0 flex-1">
+            <button
+              type="button"
+              className="block w-full cursor-pointer text-left"
+              onClick={() => setSelected(a)}
+              aria-label={`Details: ${a.summaryLine}`}
+            >
+              <span className="block">
+                <b>{a.event}</b>
+                {a.summaryLine.slice(a.event.length)}
+              </span>
+              {a.whatLine && (
+                <span className="mt-0.5 line-clamp-2 block text-[12.5px]">{a.whatLine}</span>
+              )}
+            </button>
+            {detailed && (
+              <div className="mt-2 space-y-2">
+                {a.facts.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {a.facts.map((fact) => (
+                      <Badge key={fact} variant="secondary">
+                        {fact}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+                {a.sections
+                  .filter((s) => !s.shared && s.label !== 'What')
+                  .map((s) => (
+                    <p key={s.label} className="text-[12.5px]">
+                      <b>{s.label}:</b> {s.text}
+                      {s.truncated ? '…' : ''}
+                    </p>
+                  ))}
+                {!a.groupId && a.instruction && (
+                  <p className="text-[12.5px]">
+                    <b>What to do:</b> {a.instruction}
+                  </p>
+                )}
+              </div>
             )}
-            <p className="mt-2 text-[12px]">Issued by {a.senderName}. Not for life-safety decisions; follow official guidance.</p>
-          </details>
+          </div>
+          <button
+            type="button"
+            className="shrink-0 cursor-pointer text-[12px] underline"
+            onClick={() => setSelected(a)}
+          >
+            Details
+          </button>
         </div>
       ))}
+      {sharedBlocks.map((block) => (
+        <div key={block.key} className="alert sev-unknown" role="note">
+          <span style={{ color: 'var(--warn)' }}>
+            <AlertIcon />
+          </span>
+          <div className="min-w-0 flex-1 space-y-2">
+            <p className="text-[12.5px]">
+              <b>Shared by {block.events}</b>
+            </p>
+            {block.sections.map((s) => (
+              <p key={s.label} className="text-[12.5px]">
+                <b>{s.label}:</b> {s.text}
+                {s.truncated ? '…' : ''}
+              </p>
+            ))}
+            {block.instruction && (
+              <p className="text-[12.5px]">
+                <b>What to do:</b> {block.instruction}
+              </p>
+            )}
+          </div>
+        </div>
+      ))}
+      <AlertDetailSheet alert={selected} onClose={() => setSelected(null)} />
     </div>
   );
 }
@@ -939,6 +1110,7 @@ function Views(props: ViewProps) {
               fetchedAt={props.fetchedAt}
               loading={false}
               timezone={f.timezone}
+              detailed
             />
             <p className="text-[12.5px] text-muted-foreground">
               Official warnings come from the National Weather Service. Not for life-safety decisions; check{' '}
