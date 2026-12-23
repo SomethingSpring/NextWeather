@@ -80,6 +80,13 @@ describe('validateAlertSummary', () => {
     ).toBeNull();
   });
 
+  it('allows conditional warning mentions in a watch summary', () => {
+    const s =
+      'Tornado Watch 742 covers 35 counties in Middle Tennessee until 8 PM CST this evening. ' +
+      'Be ready to take shelter if a tornado warning is issued for your area.';
+    expect(validateAlertSummary(s, 'Tornado Watch')).toBe(s);
+  });
+
   it('rejects downgrading a warning', () => {
     expect(
       validateAlertSummary(

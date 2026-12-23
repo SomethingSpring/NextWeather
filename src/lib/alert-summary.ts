@@ -4,7 +4,7 @@
 // here trusts client-supplied text.
 import type { WeatherAlert } from './api';
 
-export const ALERT_SUMMARY_MAX_CHARS = 700;
+export const ALERT_SUMMARY_MAX_CHARS = 900;
 const DESCRIPTION_CAP = 6000;
 const INSTRUCTION_CAP = 2000;
 
@@ -47,27 +47,41 @@ export function alertSummaryMessages(alert: WeatherAlert, sourceLabel: string) {
   ];
 }
 
-/** Reject model output that is empty, bloated, or flips watch/warning.
- *  Returns the cleaned summary, or null to fall back to parsed sections. */
-export function validateAlertSummary(raw: string | null | undefined, event: string): string | null {
-  if (!raw) return null;
-  const text = raw
-    .replace(/^\s*(summary|ai summary)\s*:\s*/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (text.length < 30 || text.length > ALERT_SUMMARY_MAX_CHARS) return null;
+/** Why model output was rejected, for a corrective retry + reporting. */
+export function alertSummaryRejectReason(
+  raw: string | null | undefined,
+  event: string,
+): string | null {
+  if (!raw?.trim()) return 'empty';
+  const text = raw.replace(/\s+/g, ' ').trim();
+  if (text.length < 30) return 'too short';
+  if (text.length > ALERT_SUMMARY_MAX_CHARS) return 'too long';
   const ev = event.toLowerCase();
   const out = text.toLowerCase();
   // Tornado/severe thunderstorm watch <-> warning flips are the dangerous
-  // failure mode; reject rather than display.
+  // failure mode; reject rather than display. Conditional mentions
+  // ("if a tornado warning is issued") are legitimate safety context.
   if (ev.includes('watch')) {
-    if (!out.includes('watch')) return null;
-    if (/\b(tornado|severe thunderstorm|flash flood) warning\b/.test(out)) return null;
+    if (!out.includes('watch')) return 'watch type missing';
+    const flip = out.match(/\b(tornado|severe thunderstorm|flash flood) warning\b/);
+    if (flip && !/\b(if|when|for|any|a possible|possible)\b[^.]{0,40}$/.test(out.slice(0, flip.index))) {
+      return 'watch upgraded to warning';
+    }
   }
-  if (ev.includes('warning') && !ev.includes('watch')) {
-    if (!out.includes('warning')) return null;
+  if (ev.includes('warning') && !ev.includes('watch') && !out.includes('warning')) {
+    return 'warning type missing';
   }
-  return text;
+  return null;
+}
+
+/** Reject model output that is empty, bloated, or flips watch/warning.
+ *  Returns the cleaned summary, or null to fall back to parsed sections. */
+export function validateAlertSummary(raw: string | null | undefined, event: string): string | null {
+  if (alertSummaryRejectReason(raw, event)) return null;
+  return raw!
+    .replace(/^\s*(summary|ai summary)\s*:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /** Stable content fingerprint input: any text change re-summarizes. */

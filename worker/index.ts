@@ -21,6 +21,7 @@ import { parseTwcPollen, pollenCacheFresh, pollenUnavailableReason } from '../sr
 import {
   alertContentFingerprint,
   alertSummaryMessages,
+  alertSummaryRejectReason,
   validateAlertSummary,
 } from '../src/lib/alert-summary';
 import type { WeatherAlert } from '../src/lib/api';
@@ -513,16 +514,32 @@ async function handleAlertSummary(env: Env, url: URL): Promise<Response> {
     // cache table may not exist yet; AI path still works
   }
   try {
-    const out = (await env.AI.run(MODEL, {
-      messages: alertSummaryMessages(alert, sourceLabel),
-      max_tokens: 180,
-      temperature: 0.2,
-    })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
-    const summary = validateAlertSummary(
-      out.response ?? out.choices?.[0]?.message?.content,
-      alert.event,
-    );
-    if (!summary) throw new Error('summary failed validation');
+    const runModel = async (extra?: string) => {
+      const messages = alertSummaryMessages(alert, sourceLabel);
+      if (extra) messages.push({ role: 'user', content: extra });
+      const out = (await env.AI.run(MODEL, {
+        messages,
+        max_tokens: 160,
+        temperature: 0.2,
+      })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+      return out.response ?? out.choices?.[0]?.message?.content;
+    };
+    let raw = await runModel();
+    let summary = validateAlertSummary(raw, alert.event);
+    if (!summary) {
+      // One corrective retry; micro models sometimes ramble or flip type.
+      const reason = alertSummaryRejectReason(raw, alert.event) ?? 'invalid';
+      raw = await runModel(
+        `Your previous summary was rejected (${reason}). Rewrite in at most 3 short sentences under 600 characters. ` +
+          `Call it a ${alert.event} exactly; do not call it any other alert type.`,
+      );
+      summary = validateAlertSummary(raw, alert.event);
+      if (!summary) {
+        throw new Error(
+          `summary failed validation: ${alertSummaryRejectReason(raw, alert.event) ?? 'invalid'}`,
+        );
+      }
+    }
     try {
       await env.DB.prepare(
         `INSERT OR IGNORE INTO alert_summaries (alert_id, content_hash, model, summary, created_at)
