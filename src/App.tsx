@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import {
   fetchAirQuality,
+  fetchAlertSummary,
   fetchAlerts,
   fetchFavoriteTemps,
   fetchForecast,
@@ -793,12 +794,34 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
 
 function AlertDetailSheet({
   alert,
+  source = 'nws',
+  place,
   onClose,
 }: {
   alert: ParsedAlert | null;
+  source?: AlertsSource;
+  place: Place;
   onClose: () => void;
 }) {
   const [showRaw, setShowRaw] = useState(false);
+  const [aiSummary, setAiSummary] = useState<string | null>(null);
+  const [aiLoading, setAiLoading] = useState(false);
+  const alertId = alert?.id;
+  useEffect(() => {
+    setAiSummary(null);
+    if (!alertId) return;
+    const ctrl = new AbortController();
+    setAiLoading(true);
+    fetchAlertSummary(alertId, source, place, ctrl.signal)
+      .then((s) => setAiSummary(s))
+      .catch(() => setAiSummary(null))
+      .finally(() => {
+        if (!ctrl.signal.aborted) setAiLoading(false);
+      });
+    return () => ctrl.abort();
+    // place/source are stable for a given alert list
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [alertId]);
   return (
     <Sheet
       open={alert !== null}
@@ -822,6 +845,31 @@ function AlertDetailSheet({
               <SheetDescription>{alert.summaryLine}</SheetDescription>
             </SheetHeader>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-6 text-[13.5px]">
+              {(aiLoading || aiSummary) && (
+                <div className="rounded-lg border border-border bg-muted/40 p-3" style={{ minHeight: 76 }}>
+                  {aiLoading && !aiSummary ? (
+                    <div className="space-y-2" aria-label="Loading AI summary">
+                      <Skeleton style={{ height: 14, width: '92%' }} />
+                      <Skeleton style={{ height: 14, width: '78%' }} />
+                      <Skeleton style={{ height: 14, width: '55%' }} />
+                    </div>
+                  ) : (
+                    <>
+                      <p className="flex gap-2">
+                        <Sparkles
+                          className="mt-0.5 size-4 shrink-0"
+                          style={{ color: 'var(--sky)' }}
+                        />
+                        <span>{aiSummary}</span>
+                      </p>
+                      <p className="mt-1.5 pl-6 text-[11.5px] text-muted-foreground">
+                        AI summary, can make mistakes; check{' '}
+                        {source === 'metoffice' ? 'the Met Office' : 'NWS'} for official wording.
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
               {alert.facts.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {alert.facts.map((fact) => (
@@ -855,7 +903,9 @@ function AlertDetailSheet({
                 className="text-[12.5px] underline"
                 onClick={() => setShowRaw((v) => !v)}
               >
-                {showRaw ? 'Hide full NWS text' : 'Full NWS text'}
+                {showRaw
+                  ? `Hide full ${source === 'metoffice' ? 'Met Office' : 'NWS'} text`
+                  : `Full ${source === 'metoffice' ? 'Met Office' : 'NWS'} text`}
               </button>
               {showRaw && (
                 <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg border border-border p-3 text-[11.5px] text-muted-foreground">
@@ -1037,7 +1087,12 @@ function AlertsBanner({
           </div>
         </div>
       ))}
-      <AlertDetailSheet alert={selected} onClose={() => setSelected(null)} />
+      <AlertDetailSheet
+        alert={selected}
+        source={source}
+        place={place}
+        onClose={() => setSelected(null)}
+      />
     </div>
   );
 }

@@ -128,6 +128,18 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   Per-IP rate limits; any AI failure returns fallback and the client
   keeps the rule-based summary. UI: folded into the Overview hero
   "Next 24 hours" box with a Sparkles icon, no separate card.
+- `GET /api/alert-summary?source=nws|metoffice&id&lat&lon`: Granite
+  summary of one alert individually (Caleb, 2026-12-23, after a massive
+  tornado watch). The Worker fetches the alert server-side by id (NWS
+  `api.weather.gov/alerts/{id}`; UK via the NSWWS/RSS feed), never
+  trusting client text, and caches in D1 `alert_summaries` (migration
+  `0003_alert_summaries.sql`) by alert id + content hash + model.
+  Prompt compresses county/city lists, preserves times/areas and the
+  exact watch-vs-warning type; output that flips watch/warning is
+  rejected. 10/min per-IP. Any failure returns `summary:null` and the
+  detail sheet keeps the parsed sections + full-text toggle. UI:
+  Sparkles summary at the top of the alert detail sheet with an
+  "AI summary, can make mistakes" disclaimer.
 
 ## UK alerts (2026-12-23)
 

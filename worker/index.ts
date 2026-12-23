@@ -18,6 +18,12 @@ import {
   ukFeedSource,
 } from '../src/lib/uk-alerts';
 import { parseTwcPollen, pollenCacheFresh, pollenUnavailableReason } from '../src/lib/pollen';
+import {
+  alertContentFingerprint,
+  alertSummaryMessages,
+  validateAlertSummary,
+} from '../src/lib/alert-summary';
+import type { WeatherAlert } from '../src/lib/api';
 
 interface Env {
   ASSETS: { fetch: (req: Request) => Promise<Response> };
@@ -373,23 +379,21 @@ async function nswwsAlerts(apiKey: string, lat: number, lon: number) {
   return alerts;
 }
 
-async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
-  const lat = Number(url.searchParams.get('lat'));
-  const lon = Number(url.searchParams.get('lon'));
+async function fetchUkAlerts(env: Env, lat: number, lon: number) {
   const region = regionForCoords(lat, lon);
-  if (!region) return json({ alerts: [], region: null, source: 'Met Office', feed: 'none' });
+  if (!region) return { alerts: [] as WeatherAlert[], region: null, source: 'Met Office', feed: 'none' };
   // NSWWS polygons when the secret is set; RSS fallback on any failure,
   // so deploys are safe before/without the secret.
   if (env.METOFFICE_API_KEY) {
     try {
       const alerts = await nswwsAlerts(env.METOFFICE_API_KEY, lat, lon);
-      return json({
+      return {
         alerts,
         region,
         source: 'Met Office NSWWS',
         feed: ukFeedSource(true, true),
         attribution: 'Met Office, Crown copyright',
-      });
+      };
     } catch {
       // fall through to RSS
     }
@@ -403,19 +407,140 @@ async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
   if (hit) xml = await hit.text();
   if (!xml) {
     const res = await fetch(feedUrl, { headers: { 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' } });
-    if (!res.ok) return json({ error: `Met Office feed ${res.status}` }, 502);
+    if (!res.ok) throw new Error(`Met Office feed ${res.status}`);
     xml = await res.text();
     await cache
       .put(cacheKey, new Response(xml, { headers: { 'cache-control': 'public, max-age=600', 'content-type': 'application/rss+xml' } }))
       .catch(() => undefined);
   }
-  return json({
+  return {
     alerts: parseMetOfficeRss(xml, region),
     region,
     source: 'Met Office',
     feed: ukFeedSource(Boolean(env.METOFFICE_API_KEY), false),
     attribution: 'Met Office, Crown copyright',
+  };
+}
+
+async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
+  const lat = Number(url.searchParams.get('lat'));
+  const lon = Number(url.searchParams.get('lon'));
+  try {
+    return json(await fetchUkAlerts(env, lat, lon));
+  } catch (err) {
+    return json({ error: err instanceof Error ? err.message : 'Met Office feed failed' }, 502);
+  }
+}
+
+/** Fetch one NWS alert server-side by id; client text is never trusted.
+ *  Accepts the full api.weather.gov alert URL or a bare urn:oid id. */
+async function fetchNwsAlert(id: string): Promise<WeatherAlert | null> {
+  let url: string;
+  if (id.startsWith('https://api.weather.gov/alerts/')) {
+    url = id;
+  } else if (/^urn:oid:[0-9.]+$/.test(id)) {
+    url = `https://api.weather.gov/alerts/${id}`;
+  } else {
+    return null;
+  }
+  const res = await fetch(url, {
+    headers: {
+      'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)',
+      accept: 'application/geo+json',
+    },
   });
+  if (!res.ok) return null;
+  const raw = (await res.json()) as {
+    id?: string;
+    properties?: Record<string, string | null> & { parameters?: Record<string, string[]> };
+  };
+  const p = raw.properties;
+  if (!p?.event) return null;
+  return {
+    id: raw.id ?? id,
+    event: p.event,
+    headline: p.headline ?? '',
+    severity: p.severity ?? 'Unknown',
+    urgency: p.urgency ?? '',
+    certainty: p.certainty ?? '',
+    expires: p.expires ?? null,
+    ends: p.ends ?? null,
+    onset: p.onset ?? p.effective ?? null,
+    areaDesc: p.areaDesc ?? '',
+    parameters: p.parameters ?? {},
+    description: p.description ?? '',
+    instruction: p.instruction ?? null,
+    senderName: p.senderName ?? 'National Weather Service',
+  };
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Granite summary for one alert, D1-cached by id + content hash + model.
+ *  Any failure returns summary:null and the UI keeps parsed sections. */
+async function handleAlertSummary(env: Env, url: URL): Promise<Response> {
+  const source = url.searchParams.get('source') ?? 'nws';
+  const id = url.searchParams.get('id') ?? '';
+  if (!id || id.length > 300) return json({ summary: null, fallback: true, reason: 'missing id' });
+  let alert: WeatherAlert | null = null;
+  let sourceLabel = 'National Weather Service';
+  try {
+    if (source === 'metoffice') {
+      sourceLabel = 'Met Office';
+      const lat = Number(url.searchParams.get('lat'));
+      const lon = Number(url.searchParams.get('lon'));
+      const { alerts } = await fetchUkAlerts(env, lat, lon);
+      alert = alerts.find((a) => a.id === id) ?? null;
+    } else {
+      alert = await fetchNwsAlert(id);
+    }
+  } catch {
+    alert = null;
+  }
+  if (!alert) return json({ summary: null, fallback: true, reason: 'alert not found' });
+  const contentHash = await sha256Hex(alertContentFingerprint(alert));
+  try {
+    const cached = await env.DB.prepare(
+      'SELECT summary, model FROM alert_summaries WHERE alert_id = ? AND content_hash = ? AND model = ?',
+    )
+      .bind(alert.id, contentHash, MODEL)
+      .first<{ summary: string; model: string }>();
+    if (cached) return json({ summary: cached.summary, model: cached.model, cached: true, event: alert.event });
+  } catch {
+    // cache table may not exist yet; AI path still works
+  }
+  try {
+    const out = (await env.AI.run(MODEL, {
+      messages: alertSummaryMessages(alert, sourceLabel),
+      max_tokens: 180,
+      temperature: 0.2,
+    })) as { response?: string; choices?: Array<{ message?: { content?: string } }> };
+    const summary = validateAlertSummary(
+      out.response ?? out.choices?.[0]?.message?.content,
+      alert.event,
+    );
+    if (!summary) throw new Error('summary failed validation');
+    try {
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO alert_summaries (alert_id, content_hash, model, summary, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+        .bind(alert.id, contentHash, MODEL, summary, Date.now())
+        .run();
+    } catch {
+      // cache write is best-effort
+    }
+    return json({ summary, model: MODEL, cached: false, event: alert.event });
+  } catch (err) {
+    return json({
+      summary: null,
+      fallback: true,
+      reason: err instanceof Error ? err.message.slice(0, 200) : 'AI unavailable',
+    });
+  }
 }
 
 async function handlePollen(env: Env, url: URL): Promise<Response> {
@@ -476,13 +601,16 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
       const ip = request.headers.get('cf-connecting-ip') ?? 'unknown';
-      if (rateLimited(ip, url.pathname === '/api/summary' ? 20 : 60)) {
+      const limit =
+        url.pathname === '/api/alert-summary' ? 10 : url.pathname === '/api/summary' ? 20 : 60;
+      if (rateLimited(`${ip}|${url.pathname}`, limit)) {
         return json({ error: 'rate limited' }, 429);
       }
       try {
         if (url.pathname === '/api/history') return await handleHistory(env, url);
         if (url.pathname === '/api/summary') return await handleSummary(env, url);
         if (url.pathname === '/api/alerts-uk') return await handleUkAlerts(env, url);
+        if (url.pathname === '/api/alert-summary') return await handleAlertSummary(env, url);
         if (url.pathname === '/api/pollen') return await handlePollen(env, url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);

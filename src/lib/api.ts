@@ -206,6 +206,24 @@ export async function fetchAlerts(
   })) };
 }
 
+/** Granite summary for one alert. Worker fetches the alert server-side
+ *  by id and D1-caches; null means fall back to parsed sections. */
+export async function fetchAlertSummary(
+  alertId: string,
+  source: AlertsSource,
+  place: Place,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const params = new URLSearchParams({
+    id: alertId,
+    source: source === 'metoffice' ? 'metoffice' : 'nws',
+    lat: String(place.lat),
+    lon: String(place.lon),
+  });
+  const raw = await getJson<{ summary?: string | null }>(`/api/alert-summary?${params}`, signal);
+  return raw.summary ?? null;
+}
+
 interface GeocodeResult {
   id: number;
   name: string;
