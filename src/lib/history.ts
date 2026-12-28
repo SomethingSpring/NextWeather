@@ -15,8 +15,6 @@ export interface CanonicalLocation {
   cellMaxLat: number;
   cellMinLon: number;
   cellMaxLon: number;
-  exactLat: number;
-  exactLon: number;
 }
 
 function round2(v: number): number {
@@ -39,26 +37,44 @@ export function canonicalLocation(lat: number, lon: number): CanonicalLocation {
     cellMaxLat: gridLat + 0.005,
     cellMinLon: gridLon - 0.005,
     cellMaxLon: gridLon + 0.005,
-    exactLat: lat,
-    exactLon: lon,
   };
 }
 
-/** Merge a newly seen name into display name + aliases. Longer, more
- *  specific names win ("Lakewood, CO" over "Lakewood"); every distinct
- *  spelling is kept as an alias. */
+/** Cap and sanitize a caller-supplied display name. Names are display
+ *  metadata only; they must never carry markup, control characters, or
+ *  prompt-length payloads into D1 or the AI prompt. */
+export function sanitizeName(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f<>`\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+    .trim();
+  return cleaned || null;
+}
+
+export const MAX_ALIASES = 8;
+
+/** Merge a newly seen name into display name + aliases. The first
+ *  established display name wins: a later caller must not be able to
+ *  rename (deface) a location for everyone by sending a longer name.
+ *  Aliases are sanitized and capped. */
 export function mergeNames(
   displayName: string | null,
   aliases: string[],
   incoming: string | null | undefined,
 ): { displayName: string | null; aliases: string[] } {
-  const name = incoming?.trim();
-  if (!name) return { displayName, aliases };
-  const all = new Set(aliases);
-  if (displayName) all.add(displayName);
-  all.add(name);
-  const best = [...all].sort((a, b) => b.length - a.length)[0] ?? null;
-  return { displayName: best, aliases: [...all].sort() };
+  const cleanDisplay = sanitizeName(displayName);
+  const name = sanitizeName(incoming);
+  const all: string[] = [];
+  for (const candidate of [cleanDisplay, ...aliases.map(sanitizeName), name]) {
+    if (candidate && !all.includes(candidate)) all.push(candidate);
+  }
+  return {
+    displayName: cleanDisplay ?? name,
+    aliases: all.slice(0, MAX_ALIASES).sort(),
+  };
 }
 
 export interface HistoryDay {

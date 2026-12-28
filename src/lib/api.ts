@@ -95,8 +95,18 @@ export interface WeatherAlert {
 
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(url, { signal, headers: { Accept: 'application/json' } });
-  if (!res.ok) throw new Error(`Request failed (${res.status}) for ${new URL(url).hostname}`);
+  if (!res.ok) {
+    const host = url.startsWith('/') ? 'NextWeather API' : new URL(url).hostname;
+    throw new Error(`Request failed (${res.status}) for ${host}`);
+  }
   return (await res.json()) as T;
+}
+
+/** Coordinates sent to our own Worker API are rounded to the ~1.1 km
+ *  grid first; exact positions never leave the browser for /api/*. */
+export function roundedCoords(place: Place): { lat: string; lon: string } {
+  const round2 = (v: number) => (Math.round(v * 100) / 100).toFixed(2);
+  return { lat: round2(place.lat), lon: round2(place.lon) };
 }
 
 export async function fetchForecast(place: Place, signal?: AbortSignal): Promise<Forecast> {
@@ -174,7 +184,7 @@ export async function fetchAlerts(
 ): Promise<{ alerts: WeatherAlert[]; source: AlertsSource }> {
   if (isUkCoords(place.lat, place.lon)) {
     const raw = await getJson<{ alerts?: WeatherAlert[] }>(
-      `/api/alerts-uk?lat=${place.lat}&lon=${place.lon}`,
+      `/api/alerts-uk?lat=${roundedCoords(place).lat}&lon=${roundedCoords(place).lon}`,
       signal,
     );
     return { alerts: raw.alerts ?? [], source: 'metoffice' };
@@ -220,14 +230,19 @@ export function fetchAlertSummary(
   const key = `${source}:${alertId}`;
   let cached = alertSummaryCache.get(key);
   if (!cached) {
+    const rounded = roundedCoords(place);
     const params = new URLSearchParams({
       id: alertId,
       source: source === 'metoffice' ? 'metoffice' : 'nws',
-      lat: String(place.lat),
-      lon: String(place.lon),
+      lat: rounded.lat,
+      lon: rounded.lon,
     });
     cached = getJson<{ summary?: string | null }>(`/api/alert-summary?${params}`)
-      .then((raw) => raw.summary ?? null)
+      .then((raw) => {
+        const summary = raw.summary ?? null;
+        if (!summary) alertSummaryCache.delete(key); // failure is retryable
+        return summary;
+      })
       .catch((err) => {
         alertSummaryCache.delete(key);
         throw err;

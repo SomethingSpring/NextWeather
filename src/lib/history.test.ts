@@ -23,9 +23,11 @@ describe('canonicalLocation identity', () => {
     expect(canonicalLocation(39.7012, -105.0839).gridKey).toBe('39.70,-105.08');
   });
 
-  it('stores exact coords and cell bounds', () => {
+  it('keeps only grid coords and cell bounds, never exact coords', () => {
     const c = canonicalLocation(39.7047, -105.0814);
-    expect(c.exactLat).toBe(39.7047);
+    expect(c.gridLat).toBe(39.7);
+    expect(c.gridLon).toBe(-105.08);
+    expect(c).not.toHaveProperty('exactLat');
     expect(c.cellMinLat).toBeCloseTo(39.695);
     expect(c.cellMaxLat).toBeCloseTo(39.705);
     expect(c.cellMinLon).toBeCloseTo(-105.085);
@@ -40,13 +42,23 @@ describe('canonicalLocation identity', () => {
 });
 
 describe('mergeNames', () => {
-  it('same coords, different spellings: one location, best name + aliases', () => {
-    let m = mergeNames(null, [], 'Lakewood');
-    m = mergeNames(m.displayName, m.aliases, 'Lakewood, CO');
+  it('first established name wins; later callers cannot rename a location', () => {
+    let m = mergeNames(null, [], 'Lakewood, CO');
+    m = mergeNames(m.displayName, m.aliases, 'Lakewood');
     expect(m.displayName).toBe('Lakewood, CO');
     expect(m.aliases).toEqual(['Lakewood', 'Lakewood, CO']);
-    m = mergeNames(m.displayName, m.aliases, 'Lakewood');
-    expect(m.aliases).toEqual(['Lakewood', 'Lakewood, CO']);
+    m = mergeNames(m.displayName, m.aliases, 'A much longer defaced name that would have won before');
+    expect(m.displayName).toBe('Lakewood, CO');
+  });
+
+  it('sanitizes and caps names and aliases', () => {
+    const m = mergeNames(null, [], '  <script>alert(1)</script> ' + 'x'.repeat(200));
+    expect(m.displayName).not.toContain('<');
+    expect(m.displayName!.length).toBeLessThanOrEqual(80);
+    let capped = mergeNames('A', [], null);
+    for (let i = 0; i < 20; i++) capped = mergeNames(capped.displayName, capped.aliases, `Name ${i}`);
+    expect(capped.aliases.length).toBeLessThanOrEqual(8);
+    expect(mergeNames(null, [], '   ')).toEqual({ displayName: null, aliases: [] });
   });
 });
 
