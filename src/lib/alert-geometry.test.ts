@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_GEOMETRY_POINTS,
   alertsToFeatureCollection,
+  isZoneRef,
+  mergeZoneGeometries,
+  parseZoneRefs,
   sanitizeAlertGeometry,
   severityColor,
   shapedSeverities,
@@ -99,6 +102,63 @@ describe('severity colors + feature collection', () => {
   it('legend severities are shaped-only, most severe first', () => {
     expect(shapedSeverities(alerts)).toEqual(['Extreme', 'Severe', 'Unknown']);
     expect(shapedSeverities([])).toEqual([]);
+  });
+});
+
+describe('NWS zone refs + merged area shapes', () => {
+  it('parses affectedZones URLs, pinning host and validating refs', () => {
+    expect(
+      parseZoneRefs([
+        'https://api.weather.gov/zones/forecast/PAZ106',
+        'https://api.weather.gov/zones/county/PAC029',
+        'https://api.weather.gov/zones/forecast/PAZ106', // dupe
+        'https://evil.example/zones/forecast/PAZ106',
+        'http://api.weather.gov/zones/forecast/PAZ105',
+        'https://api.weather.gov/zones/forecast/../../etc',
+        'https://api.weather.gov/zones/whatever/PAZ106',
+        'not a url',
+        42,
+      ]),
+    ).toEqual(['forecast/PAZ106', 'county/PAC029']);
+    expect(parseZoneRefs(undefined)).toEqual([]);
+    expect(isZoneRef('fire/PAZ106')).toBe(true);
+    expect(isZoneRef('forecast/paz106')).toBe(false);
+    expect(isZoneRef('forecast/PAZ106/extra')).toBe(false);
+  });
+
+  it('merges zone geometries into one capped MultiPolygon', () => {
+    const zone = sanitizeAlertGeometry({ type: 'Polygon', coordinates: [SQUARE] });
+    const merged = mergeZoneGeometries([zone, null, zone, undefined]);
+    expect(merged?.type).toBe('MultiPolygon');
+    if (merged?.type === 'MultiPolygon') expect(merged.coordinates).toHaveLength(2);
+    expect(mergeZoneGeometries([null, undefined])).toBeNull();
+    expect(mergeZoneGeometries([])).toBeNull();
+  });
+
+  it('area alerts become kind=zone features; polygons win over zones', () => {
+    const zone = mergeZoneGeometries([
+      sanitizeAlertGeometry({ type: 'Polygon', coordinates: [SQUARE] }),
+    ]);
+    const fc = alertsToFeatureCollection([
+      { id: 'w', event: 'Flood Watch', severity: 'Severe', geometry: null, zoneGeometry: zone },
+      {
+        id: 'p',
+        event: 'Flood Warning',
+        severity: 'Severe',
+        geometry: sanitizeAlertGeometry({ type: 'Polygon', coordinates: [SQUARE] }),
+        zoneGeometry: zone,
+      },
+      { id: 'n', event: 'Wind Advisory', severity: 'Moderate', geometry: null, zoneGeometry: null },
+    ]);
+    expect(fc.features.map((f) => [f.properties.id, f.properties.kind])).toEqual([
+      ['w', 'zone'],
+      ['p', 'polygon'],
+    ]);
+    expect(
+      shapedSeverities([
+        { id: 'w', event: 'Flood Watch', severity: 'Severe', geometry: null, zoneGeometry: zone },
+      ]),
+    ).toEqual(['Severe']);
   });
 });
 

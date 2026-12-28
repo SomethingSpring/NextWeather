@@ -1,7 +1,12 @@
 // Client-side data fetching. All sources are free and keyless.
 import { isUkCoords } from './uk-alerts';
 import { AQ_CURRENT_VARS, parseAirQuality, type AirQuality } from './air-quality';
-import { sanitizeAlertGeometry, type AlertGeometry } from './alert-geometry';
+import {
+  isZoneRef,
+  parseZoneRefs,
+  sanitizeAlertGeometry,
+  type AlertGeometry,
+} from './alert-geometry';
 
 export type { AlertGeometry };
 
@@ -97,6 +102,11 @@ export interface WeatherAlert {
   /** Map shape for the radar overlay; null for zone/area alerts whose
    *  upstream product carries no polygon (never invented). */
   geometry?: AlertGeometry | null;
+  /** NWS affected-zone refs ("forecast/PAZ106") for area alerts; the
+   *  radar lazily resolves them to real zone boundaries via /api/zones. */
+  zoneRefs?: string[];
+  /** Merged zone boundaries, filled in by the radar overlay only. */
+  zoneGeometry?: AlertGeometry | null;
 }
 
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
@@ -202,7 +212,10 @@ export async function fetchAlerts(
     features?: Array<{
       id: string;
       geometry?: unknown;
-      properties: Record<string, string | null> & { parameters?: Record<string, string[]> };
+      properties: Record<string, string | null> & {
+        parameters?: Record<string, string[]>;
+        affectedZones?: string[];
+      };
     }>;
   }>(url, signal);
   return { source: 'nws' as const, alerts: (raw.features ?? []).map((f) => ({
@@ -221,7 +234,41 @@ export async function fetchAlerts(
     instruction: f.properties.instruction ?? null,
     senderName: f.properties.senderName ?? 'National Weather Service',
     geometry: sanitizeAlertGeometry(f.geometry),
+    zoneRefs: f.geometry ? [] : parseZoneRefs(f.properties.affectedZones),
   })) };
+}
+
+/** Zone boundary geometries via the Worker proxy (edge-cached there;
+ *  zones are static). Session-cached and deduped here so Overview
+ *  mini-radar and Radar view share one request per zone. */
+const zoneGeometryCache = new Map<string, Promise<AlertGeometry | null>>();
+export function fetchZoneGeometries(refs: string[]): Promise<Map<string, AlertGeometry | null>> {
+  const wanted = [...new Set(refs.filter(isZoneRef))];
+  const missing = wanted.filter((ref) => !zoneGeometryCache.has(ref));
+  if (missing.length > 0) {
+    // Chunk under the Worker's per-request cap.
+    for (let i = 0; i < missing.length; i += 60) {
+      const chunk = missing.slice(i, i + 60);
+      const request = getJson<{ zones?: Record<string, unknown> }>(
+        `/api/zones?ids=${chunk.map(encodeURIComponent).join(',')}`,
+      ).then((raw) => raw.zones ?? {});
+      for (const ref of chunk) {
+        zoneGeometryCache.set(
+          ref,
+          request.then(
+            (zones) => sanitizeAlertGeometry(zones[ref]),
+            () => {
+              zoneGeometryCache.delete(ref); // failure is retryable
+              return null;
+            },
+          ),
+        );
+      }
+    }
+  }
+  return Promise.all(
+    wanted.map(async (ref) => [ref, await zoneGeometryCache.get(ref)!] as const),
+  ).then((entries) => new Map(entries));
 }
 
 /** Granite summary for one alert. Worker fetches the alert server-side

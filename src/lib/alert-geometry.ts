@@ -1,7 +1,9 @@
 // Alert map shapes: NWS GeoJSON geometry and Met Office NSWWS polygons,
 // sanitized and size-capped before they reach the radar map (or the
-// localStorage cache). Zone/area alerts have no geometry upstream; they
-// stay geometry-less here rather than getting an invented shape.
+// localStorage cache). Zone/area alerts carry no polygon in the alert
+// product itself, but NWS publishes each affected zone's real boundary;
+// those merged zone shapes render dashed so they read as area alerts,
+// never as precise warning polygons.
 
 export type AlertGeometry =
   | { type: 'Polygon'; coordinates: number[][][] }
@@ -95,6 +97,52 @@ export function sanitizeAlertGeometry(raw: unknown): AlertGeometry | null {
   return null;
 }
 
+/** NWS zone reference, e.g. "forecast/PAZ106" or "county/PAC029".
+ *  Types are the api.weather.gov zone collections; ids are UGC codes. */
+export const ZONE_REF_RE = /^(forecast|county|fire|marine)\/([A-Z]{2}[A-Z0-9]{4})$/;
+
+export function isZoneRef(value: string): boolean {
+  return ZONE_REF_RE.test(value);
+}
+
+/** Extract validated zone refs from an alert's affectedZones URLs.
+ *  Only api.weather.gov zone URLs count; anything else is dropped, so
+ *  upstream payloads can never point the zone proxy at another host. */
+export function parseZoneRefs(affectedZones: unknown): string[] {
+  if (!Array.isArray(affectedZones)) return [];
+  const refs: string[] = [];
+  for (const raw of affectedZones) {
+    if (typeof raw !== 'string') continue;
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      continue;
+    }
+    if (url.protocol !== 'https:' || url.hostname !== 'api.weather.gov') continue;
+    const match = url.pathname.match(/^\/zones\/([a-z]+)\/([A-Z0-9]+)$/);
+    if (!match) continue;
+    const ref = `${match[1]}/${match[2]}`;
+    if (isZoneRef(ref) && !refs.includes(ref)) refs.push(ref);
+  }
+  return refs;
+}
+
+/** Merge zone boundary geometries into one MultiPolygon per alert,
+ *  capped like warning polygons so a 40-zone watch stays light. */
+export function mergeZoneGeometries(
+  geometries: Array<AlertGeometry | null | undefined>,
+): AlertGeometry | null {
+  const polys: number[][][][] = [];
+  for (const g of geometries) {
+    if (!g) continue;
+    if (g.type === 'Polygon') polys.push(g.coordinates);
+    else polys.push(...g.coordinates);
+  }
+  if (polys.length === 0) return null;
+  return capPoints({ type: 'MultiPolygon', coordinates: polys });
+}
+
 /** Severity colors, matching the .alert.sev-* border colors in index.css. */
 export const SEVERITY_COLORS: Record<string, string> = {
   Extreme: '#ef4444',
@@ -112,7 +160,10 @@ export interface AlertShapeSource {
   id: string;
   event: string;
   severity: string;
+  /** Precise warning polygon from the alert product itself. */
   geometry?: AlertGeometry | null;
+  /** Merged affected-zone boundaries for area alerts (dashed). */
+  zoneGeometry?: AlertGeometry | null;
 }
 
 export interface AlertFeatureCollection {
@@ -120,34 +171,45 @@ export interface AlertFeatureCollection {
   features: Array<{
     type: 'Feature';
     geometry: AlertGeometry;
-    properties: { id: string; event: string; severity: string; color: string };
+    properties: {
+      id: string;
+      event: string;
+      severity: string;
+      color: string;
+      kind: 'polygon' | 'zone';
+    };
   }>;
 }
 
-/** GeoJSON for the radar alert layers: only alerts with a real shape. */
+/** GeoJSON for the radar alert layers: warning polygons first-class,
+ *  area alerts via their merged zone boundaries (kind "zone"). */
 export function alertsToFeatureCollection(alerts: AlertShapeSource[]): AlertFeatureCollection {
-  return {
-    type: 'FeatureCollection',
-    features: alerts
-      .filter((a) => a.geometry)
-      .map((a) => ({
-        type: 'Feature' as const,
-        geometry: a.geometry as AlertGeometry,
-        properties: {
-          id: a.id,
-          event: a.event,
-          severity: a.severity,
-          color: severityColor(a.severity),
-        },
-      })),
-  };
+  const features: AlertFeatureCollection['features'] = [];
+  for (const a of alerts) {
+    const geometry = a.geometry ?? a.zoneGeometry;
+    if (!geometry) continue;
+    features.push({
+      type: 'Feature',
+      geometry,
+      properties: {
+        id: a.id,
+        event: a.event,
+        severity: a.severity,
+        color: severityColor(a.severity),
+        kind: a.geometry ? 'polygon' : 'zone',
+      },
+    });
+  }
+  return { type: 'FeatureCollection', features };
 }
 
 /** Severities present among shaped alerts, most severe first (legend). */
 export function shapedSeverities(alerts: AlertShapeSource[]): string[] {
   const order = ['Extreme', 'Severe', 'Moderate', 'Minor', 'Unknown'];
   const present = new Set(
-    alerts.filter((a) => a.geometry).map((a) => (a.severity in SEVERITY_COLORS ? a.severity : 'Unknown')),
+    alerts
+      .filter((a) => a.geometry || a.zoneGeometry)
+      .map((a) => (a.severity in SEVERITY_COLORS ? a.severity : 'Unknown')),
   );
   return order.filter((s) => present.has(s));
 }

@@ -26,6 +26,7 @@ import {
   alertSummaryRejectReason,
   validateAlertSummary,
 } from '../src/lib/alert-summary';
+import { isZoneRef, sanitizeAlertGeometry, type AlertGeometry } from '../src/lib/alert-geometry';
 import type { WeatherAlert } from '../src/lib/api';
 
 interface Env {
@@ -505,6 +506,61 @@ async function fetchUkAlerts(env: Env, lat: number, lon: number) {
   };
 }
 
+/** NWS zone boundaries for area alerts (watches/advisories carry no
+ *  polygon; their affectedZones do). Host is pinned to api.weather.gov
+ *  and refs are strictly validated, so this is not an open proxy.
+ *  Zones are static: each geometry is edge-cached for a week. */
+const MAX_ZONE_REFS = 80;
+async function fetchZoneGeometry(ref: string): Promise<AlertGeometry | null> {
+  const cache =
+    typeof caches !== 'undefined'
+      ? (caches as unknown as { default: Cache }).default
+      : undefined;
+  const cacheKey = new Request(`https://nextweather.internal/zones/${ref}`);
+  const hit = cache ? await cache.match(cacheKey).catch(() => undefined) : undefined;
+  if (hit) return sanitizeAlertGeometry(await hit.json().catch(() => null));
+  const res = await fetch(`https://api.weather.gov/zones/${ref}`, {
+    headers: {
+      accept: 'application/geo+json',
+      'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)',
+    },
+  });
+  if (!res.ok) return null;
+  const payload = (await res.json().catch(() => null)) as { geometry?: unknown } | null;
+  const geometry = sanitizeAlertGeometry(payload?.geometry);
+  if (geometry && cache) {
+    await cache
+      .put(
+        cacheKey,
+        new Response(JSON.stringify(geometry), {
+          headers: { 'cache-control': 'public, max-age=604800', 'content-type': 'application/json' },
+        }),
+      )
+      .catch(() => undefined);
+  }
+  return geometry;
+}
+
+async function handleZones(url: URL): Promise<Response> {
+  const raw = url.searchParams.get('ids') ?? '';
+  const refs = [...new Set(raw.split(',').map((s) => s.trim()).filter(Boolean))];
+  if (refs.length === 0 || refs.length > MAX_ZONE_REFS || !refs.every(isZoneRef)) {
+    return json({ error: 'ids must be 1-80 NWS zone refs like forecast/PAZ106' }, 400);
+  }
+  const zones: Record<string, AlertGeometry | null> = {};
+  // Bounded concurrency: a 40-zone watch must not fan out unbounded.
+  for (let i = 0; i < refs.length; i += 8) {
+    const batch = refs.slice(i, i + 8);
+    const results = await Promise.all(
+      batch.map((ref) => fetchZoneGeometry(ref).catch(() => null)),
+    );
+    batch.forEach((ref, j) => {
+      zones[ref] = results[j];
+    });
+  }
+  return json({ zones }, 200, { 'cache-control': 'public, max-age=86400' });
+}
+
 async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
   const coords = parseCoords(url);
   if (!coords) return badCoords();
@@ -730,7 +786,9 @@ export default {
           ? 10
           : url.pathname === '/api/pollen'
             ? 20
-            : url.pathname === '/api/history' || url.pathname === '/api/alerts-uk'
+            : url.pathname === '/api/history' ||
+                url.pathname === '/api/alerts-uk' ||
+                url.pathname === '/api/zones'
               ? 30
               : 60;
       if (rateLimited(`${ip}|${url.pathname}`, limit)) {
@@ -742,6 +800,7 @@ export default {
         if (url.pathname === '/api/alerts-uk') return await handleUkAlerts(env, url);
         if (url.pathname === '/api/alert-summary') return await handleAlertSummary(env, url);
         if (url.pathname === '/api/pollen') return await handlePollen(env, url);
+        if (url.pathname === '/api/zones') return await handleZones(url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch {

@@ -25,9 +25,17 @@ maplibregl.setWorkerUrl(workerUrl);
 // All radar frames preload as hidden layers; allow more parallel tile
 // requests so the full loop is cached before playback reaches it.
 maplibregl.setMaxParallelImageRequests(32);
-import { fetchRadarFrames, type Place, type RadarFrames, type WeatherAlert } from '../lib/api';
+import {
+  fetchRadarFrames,
+  fetchZoneGeometries,
+  type AlertGeometry,
+  type Place,
+  type RadarFrames,
+  type WeatherAlert,
+} from '../lib/api';
 import {
   alertsToFeatureCollection,
+  mergeZoneGeometries,
   severityColor,
   shapedSeverities,
 } from '../lib/alert-geometry';
@@ -109,13 +117,56 @@ export default function Radar({
   // never rebuild it (fresh-object churn is what caused radar flashing).
   const [showAlerts, setShowAlerts] = useState(true);
   const [hoveringAlert, setHoveringAlert] = useState(false);
+  // Area alerts (no warning polygon) resolve their affected-zone
+  // boundaries lazily, only because the radar is on screen. Fetches
+  // are deduped/session-cached in fetchZoneGeometries; failures leave
+  // the alert shapeless rather than inventing a shape.
+  const [zoneShapes, setZoneShapes] = useState<Record<string, AlertGeometry | null>>({});
+  const [zonesLoading, setZonesLoading] = useState(false);
+  useEffect(() => {
+    const area = (alerts ?? []).filter((a) => !a.geometry && (a.zoneRefs?.length ?? 0) > 0);
+    if (area.length === 0) return;
+    let cancelled = false;
+    setZonesLoading(true);
+    fetchZoneGeometries(area.flatMap((a) => a.zoneRefs ?? []))
+      .then((byRef) => {
+        if (cancelled) return;
+        setZoneShapes((prev) => {
+          const next = { ...prev };
+          for (const a of area) {
+            next[a.id] = mergeZoneGeometries((a.zoneRefs ?? []).map((ref) => byRef.get(ref)));
+          }
+          return next;
+        });
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setZonesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [alerts]);
+  const alertsWithShapes = useMemo(
+    () =>
+      (alerts ?? []).map((a) =>
+        a.geometry ? a : { ...a, zoneGeometry: zoneShapes[a.id] ?? null },
+      ),
+    [alerts, zoneShapes],
+  );
   const alertFeatures = useMemo(
-    () => alertsToFeatureCollection(alerts ?? []),
-    [alerts],
+    () => alertsToFeatureCollection(alertsWithShapes),
+    [alertsWithShapes],
   );
   const shapedCount = alertFeatures.features.length;
+  const zoneShapedCount = alertFeatures.features.filter(
+    (f) => f.properties.kind === 'zone',
+  ).length;
   const shapelessCount = (alerts?.length ?? 0) - shapedCount;
-  const legendSeverities = useMemo(() => shapedSeverities(alerts ?? []), [alerts]);
+  const legendSeverities = useMemo(
+    () => shapedSeverities(alertsWithShapes),
+    [alertsWithShapes],
+  );
   const alertsVisible = showAlerts && shapedCount > 0;
 
   // Insert overlays below labels: first symbol layer (liberty) or the
@@ -240,7 +291,7 @@ export default function Radar({
           // the prop on style/source load, so it survives theme swaps).
           terrain={is3d ? TERRAIN : (null as unknown as undefined)}
           attributionControl={false}
-          interactiveLayerIds={alertsVisible ? ['alert-fill'] : []}
+          interactiveLayerIds={alertsVisible ? ['alert-fill', 'zone-fill'] : []}
           cursor={hoveringAlert ? 'pointer' : undefined}
           onClick={(e) => {
             const id = e.features?.[0]?.properties?.id;
@@ -334,10 +385,46 @@ export default function Radar({
           ))}
           {alertsVisible && (
             <Source id="alert-polygons" type="geojson" data={alertFeatures}>
+              {/* Area-alert zone boundaries first (under warning
+                  polygons): lighter fill + dashed outline so they
+                  read as broad areas, not precise polygons. */}
+              <Layer
+                id="zone-fill"
+                type="fill"
+                beforeId={beforeId}
+                filter={['==', ['get', 'kind'], 'zone']}
+                paint={{
+                  'fill-color': ['get', 'color'],
+                  'fill-opacity': [
+                    'case',
+                    ['==', ['get', 'id'], selectedAlertId ?? ''],
+                    0.2,
+                    0.08,
+                  ],
+                }}
+              />
+              <Layer
+                id="zone-outline"
+                type="line"
+                beforeId={beforeId}
+                filter={['==', ['get', 'kind'], 'zone']}
+                paint={{
+                  'line-color': ['get', 'color'],
+                  'line-width': [
+                    'case',
+                    ['==', ['get', 'id'], selectedAlertId ?? ''],
+                    2.6,
+                    1.4,
+                  ],
+                  'line-opacity': 0.9,
+                  'line-dasharray': [2, 2],
+                }}
+              />
               <Layer
                 id="alert-fill"
                 type="fill"
                 beforeId={beforeId}
+                filter={['==', ['get', 'kind'], 'polygon']}
                 paint={{
                   'fill-color': ['get', 'color'],
                   'fill-opacity': [
@@ -352,6 +439,7 @@ export default function Radar({
                 id="alert-outline"
                 type="line"
                 beforeId={beforeId}
+                filter={['==', ['get', 'kind'], 'polygon']}
                 paint={{
                   'line-color': ['get', 'color'],
                   'line-width': [
@@ -416,7 +504,7 @@ export default function Radar({
                 variant={showAlerts ? 'secondary' : 'outline'}
                 onClick={() => setShowAlerts((v) => !v)}
                 aria-pressed={showAlerts}
-                aria-label={`Toggle alert polygons (${shapedCount} on map)`}
+                aria-label={`Toggle alert shapes (${shapedCount} on map)`}
               >
                 Alerts {showAlerts ? 'on' : 'off'} · {shapedCount}
               </Button>
@@ -434,13 +522,27 @@ export default function Radar({
                     {severity}
                   </span>
                 ))}
+              {showAlerts && zoneShapedCount > 0 && (
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="inline-block size-2.5 rounded-[3px] border border-dashed"
+                    style={{ borderColor: 'currentColor' }}
+                  />
+                  dashed = area alert
+                </span>
+              )}
               {showAlerts && <span>Tap a shape for details</span>}
             </>
           ) : null}
-          {shapelessCount > 0 && (
-            <span>
-              {shapelessCount} area alert{shapelessCount === 1 ? '' : 's'} without map shapes
-            </span>
+          {zonesLoading && shapelessCount > 0 ? (
+            <span>Loading area shapes...</span>
+          ) : (
+            shapelessCount > 0 && (
+              <span>
+                {shapelessCount} area alert{shapelessCount === 1 ? '' : 's'} without map shapes
+              </span>
+            )
           )}
         </div>
       )}

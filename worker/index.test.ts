@@ -99,6 +99,48 @@ describe('worker fetch handler', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('zones rejects invalid refs without fetching, caps count', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    for (const path of [
+      '/api/zones',
+      '/api/zones?ids=' + encodeURIComponent('https://evil.example/zones/forecast/PAZ106'),
+      '/api/zones?ids=forecast/../../etc',
+      '/api/zones?ids=' +
+        Array.from({ length: 81 }, (_, i) => `forecast/PAZ${100 + i}`).join(','),
+    ]) {
+      const res = await worker.fetch(req(path), mockEnv(''));
+      expect(res.status).toBe(400);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('zones fetches pinned NWS geometry and sanitizes it', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            geometry: {
+              type: 'Polygon',
+              coordinates: [[[-75.7, 39.9], [-75.5, 39.9], [-75.5, 40.1], [-75.7, 39.9]]],
+            },
+          }),
+          { headers: { 'content-type': 'application/geo+json' } },
+        ),
+    );
+    const res = await worker.fetch(
+      req('/api/zones?ids=' + encodeURIComponent('forecast/PAZ106,county/PAC029')),
+      mockEnv(''),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('max-age=86400');
+    const body = (await res.json()) as { zones: Record<string, { type: string } | null> };
+    expect(body.zones['forecast/PAZ106']?.type).toBe('Polygon');
+    expect(body.zones['county/PAC029']?.type).toBe('Polygon');
+    for (const call of fetchSpy.mock.calls) {
+      expect(String(call[0])).toMatch(/^https:\/\/api\.weather\.gov\/zones\/(forecast|county)\//);
+    }
+  });
+
   it('hero summary with invented numbers falls back after retry', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(
