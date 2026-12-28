@@ -125,13 +125,69 @@ const SEED_FAVORITES: Place[] = [
   { id: 'fav-colorado-springs', name: 'Colorado Springs', admin1: 'CO', country: 'United States', lat: 38.8339, lon: -104.8214 },
 ];
 
-function load<T>(key: string, fallback: T): T {
+function load<T>(key: string, fallback: T, validate?: (value: unknown) => value is T): T {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (!raw) return fallback;
+    const parsed: unknown = JSON.parse(raw);
+    // Stored values are untrusted (older builds, manual edits, partial
+    // writes): a malformed shape must fall back, never white-screen.
+    if (validate && !validate(parsed)) return fallback;
+    return parsed as T;
   } catch {
     return fallback;
   }
+}
+
+function isPlace(value: unknown): value is Place {
+  if (!value || typeof value !== 'object') return false;
+  const p = value as Record<string, unknown>;
+  return (
+    typeof p.id === 'string' &&
+    typeof p.name === 'string' &&
+    p.name.length > 0 &&
+    typeof p.lat === 'number' &&
+    Number.isFinite(p.lat) &&
+    Math.abs(p.lat) <= 90 &&
+    typeof p.lon === 'number' &&
+    Number.isFinite(p.lon) &&
+    Math.abs(p.lon) <= 180 &&
+    (p.admin1 === undefined || typeof p.admin1 === 'string') &&
+    (p.country === undefined || typeof p.country === 'string')
+  );
+}
+
+function isPlaceList(value: unknown): value is Place[] {
+  return Array.isArray(value) && value.length <= 50 && value.every(isPlace);
+}
+
+function isUnits(value: unknown): value is Units {
+  return value === 'imperial' || value === 'metric';
+}
+
+function isThemePref(value: unknown): value is ThemePref {
+  return value === 'dark' || value === 'light' || value === 'system';
+}
+
+function isCachedBundle(value: unknown): value is CachedBundle {
+  if (!value || typeof value !== 'object') return false;
+  const b = value as Record<string, unknown>;
+  const f = b.forecast as Record<string, unknown> | null;
+  if (!f || typeof f !== 'object') return false;
+  const hourly = f.hourly as Record<string, unknown> | null;
+  const daily = f.daily as Record<string, unknown> | null;
+  return (
+    typeof b.fetchedAt === 'number' &&
+    typeof f.timezone === 'string' &&
+    !!f.current &&
+    typeof f.current === 'object' &&
+    !!hourly &&
+    Array.isArray(hourly.time) &&
+    !!daily &&
+    Array.isArray(daily.time) &&
+    (b.aqi === null || (typeof b.aqi === 'object' && b.aqi !== null)) &&
+    (b.alerts === null || Array.isArray(b.alerts))
+  );
 }
 
 function save(key: string, value: unknown) {
@@ -189,7 +245,7 @@ export default function App() {
       return false;
     }
   });
-  const [place, setPlaceState] = useState<Place>(() => load('nw:location', SEED_FAVORITES[0]));
+  const [place, setPlaceState] = useState<Place>(() => load('nw:location', SEED_FAVORITES[0], isPlace));
   const [locationChosen, setLocationChosen] = useState(hasSavedLocation);
   const chosenRef = useRef(hasSavedLocation);
   const setPlace = useCallback((p: Place) => {
@@ -197,9 +253,9 @@ export default function App() {
     setLocationChosen(true);
     setPlaceState(p);
   }, []);
-  const [favorites, setFavorites] = useState<Place[]>(() => load('nw:favorites', SEED_FAVORITES));
-  const [units, setUnits] = useState<Units>(() => load('nw:units', 'imperial'));
-  const [themePref, setThemePref] = useState<ThemePref>(() => load('nw:theme', 'dark'));
+  const [favorites, setFavorites] = useState<Place[]>(() => load('nw:favorites', SEED_FAVORITES, isPlaceList));
+  const [units, setUnits] = useState<Units>(() => load('nw:units', 'imperial', isUnits));
+  const [themePref, setThemePref] = useState<ThemePref>(() => load('nw:theme', 'dark', isThemePref));
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true,
   );
@@ -300,7 +356,7 @@ export default function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     const cacheKey = `nw:cache:${target.lat.toFixed(3)},${target.lon.toFixed(3)}`;
-    const cached = load<CachedBundle | null>(cacheKey, null);
+    const cached = load<CachedBundle | null>(cacheKey, null, (v): v is CachedBundle | null => v === null || isCachedBundle(v));
     if (cached) {
       setForecast(cached.forecast);
       setAqi(cached.aqi);
@@ -319,13 +375,15 @@ export default function App() {
       if (controller.signal.aborted) return;
       if (fc.status === 'rejected') throw fc.reason;
       const now = Date.now();
-      const nextAqi = aq.status === 'fulfilled' ? aq.value : null;
-      const nextAlerts = al.status === 'fulfilled' ? al.value.alerts : null;
-      const nextSource: AlertsSource = al.status === 'fulfilled' ? al.value.source : 'nws';
+      // A failed AQI/alerts fetch must not erase the cached values.
+      const nextAqi = aq.status === 'fulfilled' ? aq.value : (cached?.aqi ?? null);
+      const nextAlerts = al.status === 'fulfilled' ? al.value.alerts : (cached?.alerts ?? null);
+      const nextSource: AlertsSource =
+        al.status === 'fulfilled' ? al.value.source : (cached?.alertsSource ?? 'nws');
       setForecast(fc.value);
       setAqi(nextAqi);
       setAlerts(nextAlerts);
-      setAlertsUnavailable(al.status === 'rejected');
+      setAlertsUnavailable(al.status === 'rejected' && !cached?.alerts);
       setAlertsSource(nextSource);
       setFetchedAt(now);
       setStale(false);
@@ -352,7 +410,9 @@ export default function App() {
 
   // Auto-refresh every 15 minutes.
   useEffect(() => {
-    const id = window.setInterval(() => loadData(placeRef.current), 15 * 60 * 1000);
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') loadData(placeRef.current);
+    }, 15 * 60 * 1000);
     return () => window.clearInterval(id);
   }, [loadData]);
 
@@ -413,9 +473,9 @@ export default function App() {
           <SidebarTrigger />
           <Separator orientation="vertical" className="mr-1 h-5" />
           <div className="min-w-0">
-            <div className="truncate text-sm font-semibold leading-tight">
+            <h1 className="truncate text-sm font-semibold leading-tight">
               {isLegal ? (route === '/privacy' ? 'Privacy' : 'Terms') : chipLabel(place)}
-            </div>
+            </h1>
             <div className="truncate text-xs leading-tight text-muted-foreground">
               {isLegal ? 'NextWeather' : NAV.find((n) => n.view === view)?.label}
             </div>
@@ -742,6 +802,11 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
               if (e.key === 'Enter' && results[active]) choose(results[active]);
             }}
             placeholder="Search city or ZIP..."
+            role="combobox"
+            aria-expanded={open && results.length > 0}
+            aria-controls="nw-search-results"
+            aria-activedescendant={open && results[active] ? `nw-search-option-${results[active].id}` : undefined}
+            aria-autocomplete="list"
             aria-label="Search city or ZIP"
             className="h-9 w-full rounded-md border border-input bg-background py-1.5 pl-8 pr-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
           />
@@ -750,6 +815,7 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
             dropPos &&
             createPortal(
               <div
+                id="nw-search-results"
                 className="search-results"
                 role="listbox"
                 aria-label="Search results"
@@ -758,6 +824,7 @@ function SearchBox({ onSelect, compact }: { onSelect: (p: Place) => void; compac
                 {results.map((r, i) => (
                   <button
                     key={r.id}
+                    id={`nw-search-option-${r.id}`}
                     type="button"
                     role="option"
                     aria-selected={i === active}
@@ -1223,7 +1290,7 @@ function SectionCard({
   return (
     <Card className={className}>
       <CardContent className="p-4 sm:p-5">
-        <div className="nw-label">{title}</div>
+        <h2 className="nw-label">{title}</h2>
         {children}
       </CardContent>
     </Card>
@@ -1281,35 +1348,35 @@ function Views(props: ViewProps) {
   switch (view) {
     case 'hourly':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           {hero}
           {hourly}
           {conditions}
-        </main>
+        </div>
       );
     case 'daily':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           {hero}
           {daily}
-        </main>
+        </div>
       );
     case 'radar':
-      return <main className="grid gap-3.5">{radarCard(true)}</main>;
+      return <div className="grid gap-3.5">{radarCard(true)}</div>;
     case 'conditions':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           {hero}
           {conditions}
           <div className="grid gap-3.5 md:grid-cols-2">
             {air}
             {sun}
           </div>
-        </main>
+        </div>
       );
     case 'air':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           {hero}
           <div className={pollenVisible ? 'grid gap-3.5 md:grid-cols-2' : 'grid gap-3.5'}>
             {air}
@@ -1328,22 +1395,22 @@ function Views(props: ViewProps) {
             </SectionCard>
           )}
           {conditions}
-        </main>
+        </div>
       );
     case 'sunmoon':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           {hero}
           <div className="grid gap-3.5 md:grid-cols-2">
             {sun}
             {moon}
           </div>
           {daily}
-        </main>
+        </div>
       );
     case 'alerts':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           <SectionCard title={`Alerts · ${chipLabel(place)}`}>
             <AlertsBanner
               alerts={props.alerts}
@@ -1377,18 +1444,18 @@ function Views(props: ViewProps) {
             </p>
           </SectionCard>
           {hero}
-        </main>
+        </div>
       );
     case 'history':
       return (
-        <main className="grid gap-3.5">
+        <div className="grid gap-3.5">
           {hero}
           <HistoryView place={place} units={units} />
-        </main>
+        </div>
       );
     default:
       return (
-        <main className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
           <div className="md:col-span-2">{hero}</div>
           <div className="md:col-span-2">{hourly}</div>
           <div className="md:col-span-2">{conditions}</div>
@@ -1398,7 +1465,7 @@ function Views(props: ViewProps) {
             {sun}
           </div>
           <div className="md:col-span-2">{daily}</div>
-        </main>
+        </div>
       );
   }
 }
@@ -1988,6 +2055,14 @@ function Footer({ navigate }: { navigate: (path: string) => void }) {
           National Weather Service
         </a>{' '}
         ·{' '}
+        <a href="https://www.metoffice.gov.uk/" target="_blank" rel="noreferrer" className="underline">
+          Met Office
+        </a>{' '}
+        ·{' '}
+        <a href="https://www.weathercompany.com/" target="_blank" rel="noreferrer" className="underline">
+          The Weather Company
+        </a>{' '}
+        ·{' '}
         <a href="https://librewxr.net/" target="_blank" rel="noreferrer" className="underline">
           LibreWXR
         </a>{' '}
@@ -2042,7 +2117,7 @@ function Footer({ navigate }: { navigate: (path: string) => void }) {
 
 function PrivacyPage() {
   return (
-    <main className="prose-page rounded-xl border bg-card p-5">
+    <article className="prose-page rounded-xl border bg-card p-5">
       <h1>Privacy</h1>
       <p>Last updated December 28, 2026.</p>
       <h2>The short version</h2>
@@ -2087,13 +2162,13 @@ function PrivacyPage() {
         The last forecast for each location you view is cached in your browser so the app still shows something
         offline. Clear your browser site data to remove it.
       </p>
-    </main>
+    </article>
   );
 }
 
 function TermsPage() {
   return (
-    <main className="prose-page rounded-xl border bg-card p-5">
+    <article className="prose-page rounded-xl border bg-card p-5">
       <h1>Terms</h1>
       <p>Last updated December 22, 2026.</p>
       <h2>Use of this site</h2>
@@ -2126,7 +2201,7 @@ function TermsPage() {
       </ul>
       <h2>Changes</h2>
       <p>These terms may change as the site grows. The date above will change when they do.</p>
-    </main>
+    </article>
   );
 }
 
@@ -2268,12 +2343,12 @@ function HistoryView({ place, units }: { place: Place; units: Units }) {
           </Suspense>
           <div className="mt-3 grid grid-cols-2 gap-2.5 md:grid-cols-4">
             <Detail
-              k="Record high"
+              k={`Highest in ${rangeDays} days`}
               v={data.stats.recordHigh ? formatTemp(data.stats.recordHigh.value, units) : '--'}
               s={data.stats.recordHigh ? longDateLabel(data.stats.recordHigh.date) : ''}
             />
             <Detail
-              k="Record low"
+              k={`Lowest in ${rangeDays} days`}
               v={data.stats.recordLow ? formatTemp(data.stats.recordLow.value, units) : '--'}
               s={data.stats.recordLow ? longDateLabel(data.stats.recordLow.date) : ''}
             />

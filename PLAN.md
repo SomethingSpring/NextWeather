@@ -1,6 +1,6 @@
 # NextWeather - Feature Plan
 
-Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Repo: SomethingSpring/WeatherCenter (private, empty at check 2026-12-22). Radar in v1. Default location: geolocation first, Lakewood fallback. Live 2026-12-22 at nextweather.lakewoodlodge.workers.dev; custom domain TBD.
+Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Repo: SomethingSpring/NextWeather (private, renamed from WeatherCenter). Radar in v1. Default location: geolocation first, Lakewood fallback. Live 2026-12-22 at nextweather.lakewoodlodge.workers.dev; custom domain TBD.
 
 ## Stack (proposed, matches Caleb's other builds)
 - Vite / React / TypeScript / Tailwind / shadcn, Vadivam icons
@@ -14,9 +14,8 @@ Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Rep
   Non-commercial fair use ~10,000 calls/day, so cache in the Worker.
 - NWS api.weather.gov: official US alerts, forecast text, observations.
   Free, User-Agent required, US only. Proxy through Worker to set it.
-- RainViewer: radar tiles, past 2 hours in 10-minute frames, max zoom 7,
-  personal/educational/small community use, attribution required.
-  LibreWXR is a drop-in alternative if radar limits bite.
+- LibreWXR: HD radar tiles (512px, zoom 12, past 2h + 1h nowcast),
+  CC BY 4.0. RainViewer is the automatic fallback (free tier zoom 7).
 
 ## V1 - core dashboard
 - Location: search by city/ZIP, geolocation button, saved favorites,
@@ -76,3 +75,14 @@ Drafted 2026-12-22. Audience: public (Caleb, 2026-12-22). Name: NextWeather. Rep
   Mapterhorn DEM terrain, RainViewer draped, 2D/3D toggle, lazy-loaded
 - D1 historical data (grid-keyed locations, ERA5 backfill, History view)
   and Workers AI summary with D1 cache (2026-12-22)
+
+## Shipped after v1 (2026-12-23 to 2026-12-28)
+- react-map-gl terrain radar with smooth preloaded-frame playback,
+  Granite hero + per-alert summaries (validated, D1-cached, daily
+  budget), UK Met Office NSWWS polygon warnings, full Open-Meteo air
+  quality, US pollen behind Weather Company secret (awaiting beta key),
+  chart-integrated hourly, improved Moon card.
+- Audit fix waves 2026-12-28: icons/CSP/SW/validation, privacy
+  rounding + abuse caps, worker typecheck/tests + robustness.
+  Still open: custom domain + SEO, shareable location URLs, minutely
+  nowcast, alert polygons on radar, push notifications.

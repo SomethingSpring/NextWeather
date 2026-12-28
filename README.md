@@ -5,7 +5,7 @@ forecasts, animated radar, NWS alerts, and air quality. No accounts, no
 tracking cookies. Built like the approved v1 mockup (`mockup.html`);
 feature plan in `PLAN.md`.
 
-Repo: `SomethingSpring/WeatherCenter` (private). Live at
+Repo: `SomethingSpring/NextWeather` (private, renamed from WeatherCenter). Live at
 https://nextweather.lakewoodlodge.workers.dev (Lakewood Lodge Cloudflare
 account, Workers Builds push-to-deploy from `main`). Custom domain not
 decided yet; sitemap/OG URLs are placeholders until then.
@@ -31,7 +31,7 @@ decided yet; sitemap/OG URLs are placeholders until then.
   service worker in `public/sw.js` (app shell cache + network-first
   weather API cache for offline last-forecast)
 
-## Data sources (all free, no API key)
+## Data sources (free tiers; Met Office/TWC keys are Worker secrets)
 
 | Source | Used for | Notes |
 | --- | --- | --- |
@@ -43,6 +43,8 @@ decided yet; sitemap/OG URLs are placeholders until then.
 | Esri / OpenStreetMap | Dark-theme basemap (gray canvas base + reference labels) | OpenFreeMap has no dark style. Attribution on map + footer. |
 | Mapterhorn | Terrain DEM tiles (terrarium WebP) for 3D elevation + hillshade | Free, attribution on map + footer. |
 | react-map-gl + MapLibre GL JS | 3D map renderer (MIT/BSD) | Lazy-loaded; worker runs from blob (CSP `worker-src blob:`). |
+| Met Office DataHub NSWWS | UK warning polygons | Key in Worker secret `METOFFICE_API_KEY`; regional RSS fallback. Crown copyright. |
+| The Weather Company | US pollen 5-day | Key in Worker secret `WEATHERCOMPANY_API_KEY` (beta waitlist at last check); card hidden until configured. |
 | Zippopotam | US ZIP -> coordinates | Only for 5-digit ZIP searches. |
 | BigDataCloud | Reverse geocode for geolocation label | Only when the user grants location. Falls back to "Current location". |
 
@@ -58,7 +60,10 @@ client-side (`src/lib/weather.ts`, unit-tested).
   header re-runs geolocation any time.
 - Favorites (seeded Lakewood/Denver/Boulder/Colorado Springs), units,
   theme (dark/light/system), and last location persist in localStorage
-  (`nw:*` keys). Nothing is stored server-side.
+  (`nw:*` keys, schema-validated on load). Server-side storage is only
+  grid-cell weather history + cached AI summaries (below); exact
+  coordinates are rounded to ~1.1 km in the browser before any
+  `/api/*` call and never stored.
 - Auto-refresh every 15 minutes; last forecast per location is cached
   in localStorage and shown with a Stale badge if a refresh fails.
 - Privacy and Terms at `/privacy` and `/terms` (client routes; SPA
@@ -83,9 +88,11 @@ Live at https://nextweather.lakewoodlodge.workers.dev. Workers Builds
 4) deploys every push. Manual fallback: `npm run build && npx wrangler
 deploy`. Asset security headers come from `public/_headers`.
 
-PNG PWA icons exist locally in `public/icons/` but are not in the repo
-(text-only push path); an SVG icon is in the repo and used as favicon /
-manifest fallback. Add the PNGs via GitHub web upload when convenient.
+PNG PWA icons are generated at build time by
+`scripts/generate-icons.mjs` (base64 source in repo, since the push
+path is text-only); `npm run build` materializes `public/icons/*.png`
+before Vite copies them to `dist/`. Missing asset paths return real
+404s from the Worker instead of the SPA shell.
 
 ### Future: Worker API proxy
 
@@ -104,10 +111,11 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   search traffic matters.
 - Pollen: Open-Meteo pollen is Europe-only. The Pollen card is
   hidden entirely where no pollen data exists for the location.
-- Alerts are US-only (NWS); non-US locations show an honest
-  "alerts unavailable" state instead of a false all-clear.
-- No accounts, push notifications, historical data, or compare view;
-  those are v2 in `PLAN.md`.
+- Alerts cover the US (NWS) and UK (Met Office NSWWS/RSS); other
+  locations show an honest not-covered state instead of a false
+  all-clear.
+- No accounts, push notifications, or compare view yet; those are v2
+  in `PLAN.md`. Historical data shipped (below).
 
 ## History + AI summary (2026-12-22)
 
@@ -180,3 +188,21 @@ isolated in `src/lib/api.ts` so this is a base-URL change, not a rewrite.
   hidden entirely (Caleb, 2026-12-23); Europe keeps Open-Meteo CAMS
   pollen species in the card when present. Note: whether the beta/free tier includes the pollen
   product is unconfirmed until the key is tested live.
+
+## Audit fixes (2026-12-28)
+
+- Wave 1: build-time PWA icons, external `theme-init.js` (CSP stays
+  `script-src 'self'`), SW network-first `/api/*` with ok-only caching,
+  24h TTL + size caps, LibreWXR metadata host; Worker validation
+  (coords required/in-range 400s, GET-only 405, name cap, NWS host
+  pinning, security headers + HSTS on API, real asset 404s).
+- Wave 2: coordinates rounded to 2dp client-side (and server-side)
+  before `/api/*`; legacy exact coords/last-seen scrubbed in D1
+  (migration `0004`); first established display name wins, aliases
+  capped/sanitized; hero Granite output validated against facts;
+  global daily AI budget (500 generations, D1 `ai_usage`); tighter
+  per-IP limits; privacy copy corrected.
+- Wave 3: Worker typechecked (`tsconfig` includes `worker/`) with
+  handler tests; ErrorBoundary; localStorage schema validation;
+  partial fetch failure preserves cached AQI/alerts; AI summary
+  failures are retryable, not session-cached.

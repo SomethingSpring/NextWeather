@@ -29,7 +29,12 @@ export function heroSummaryRejectReason(
   const allowed = factNumbers(facts);
   // "next 24 hours" is a fixed phrase, not a forecast number.
   allowed.push(24);
-  const numbers = text.match(/-?\d+(?:\.\d+)?/g) ?? [];
+  // Clock times and calendar dates are framing, not forecast numbers.
+  const scrubbed = text
+    .replace(/\b\d{1,2}:\d{2}\s*(?:AM|PM)?\b/gi, ' ')
+    .replace(/\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}(?:,\s*\d{4})?\b/gi, ' ')
+    .replace(/\b20\d{2}\b/g, ' ');
+  const numbers = scrubbed.match(/-?\d+(?:\.\d+)?/g) ?? [];
   for (const token of numbers) {
     const value = Number(token);
     const traces = allowed.some(

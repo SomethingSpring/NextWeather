@@ -18,6 +18,12 @@ describe('validateHeroSummary', () => {
     expect(validateHeroSummary(text, facts)).toBe(text);
   });
 
+  it('allows clock times and dates as framing', () => {
+    const text =
+      'At 1:05 PM on December 28, 2026 it is 21°F in Lakewood. The next 24 hours reach 34°F with a low near 18°F.';
+    expect(validateHeroSummary(text, facts)).toBe(text);
+  });
+
   it('rejects invented numbers, links, markup, and bloat', () => {
     expect(heroSummaryRejectReason('It is 99°F and sunny all day long today outside.', facts)).toContain('not in the facts');
     expect(heroSummaryRejectReason('See https://example.com for the full forecast today please.', facts)).toBe('contains a link');
