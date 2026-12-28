@@ -1,5 +1,8 @@
 // Client-side data fetching. All sources are free and keyless.
 import { isUkCoords } from './uk-alerts';
+import type { NationalAlertsPayload } from './national-alerts';
+
+export type { NationalAlertsPayload };
 import { AQ_CURRENT_VARS, parseAirQuality, type AirQuality } from './air-quality';
 import {
   isZoneRef,
@@ -269,6 +272,86 @@ export function fetchZoneGeometries(refs: string[]): Promise<Map<string, AlertGe
   return Promise.all(
     wanted.map(async (ref) => [ref, await zoneGeometryCache.get(ref)!] as const),
   ).then((entries) => new Map(entries));
+}
+
+/** Every active alert nationwide for the National radar view, via the
+ *  Worker (edge-cached there ~5 min, zone shapes deduped/simplified).
+ *  Geometries are re-sanitized on receipt like all upstream shapes. */
+export async function fetchNationalAlerts(
+  region: 'us' | 'uk',
+  signal?: AbortSignal,
+): Promise<NationalAlertsPayload> {
+  const raw = await getJson<NationalAlertsPayload>(
+    `/api/alerts-national?region=${region}`,
+    signal,
+  );
+  const zones: NationalAlertsPayload['zones'] = {};
+  for (const [ref, geometry] of Object.entries(raw.zones ?? {})) {
+    const clean = sanitizeAlertGeometry(geometry);
+    if (clean && isZoneRef(ref)) zones[ref] = clean;
+  }
+  return {
+    region,
+    generatedAt: raw.generatedAt,
+    count: raw.alerts?.length ?? 0,
+    zones,
+    alerts: (raw.alerts ?? []).map((a) => ({
+      ...a,
+      geometry: sanitizeAlertGeometry(a.geometry),
+      zoneRefs: (a.zoneRefs ?? []).filter(isZoneRef),
+    })),
+  };
+}
+
+/** Full text of one NWS alert by id, for National-view shape clicks
+ *  (the national payload is slim). Host is pinned; ids are urn:oid. */
+export async function fetchNwsAlertById(id: string): Promise<WeatherAlert | null> {
+  let url: string;
+  if (/^urn:oid:[0-9.]+$/.test(id)) {
+    url = `https://api.weather.gov/alerts/${encodeURIComponent(id)}`;
+  } else {
+    let parsed: URL;
+    try {
+      parsed = new URL(id);
+    } catch {
+      return null;
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'api.weather.gov' ||
+      !/^\/alerts\/urn:oid:[0-9.]+$/.test(parsed.pathname)
+    ) {
+      return null;
+    }
+    url = `https://api.weather.gov${parsed.pathname}`;
+  }
+  const f = await getJson<{
+    id: string;
+    geometry?: unknown;
+    properties: Record<string, string | null> & {
+      parameters?: Record<string, string[]>;
+      affectedZones?: string[];
+    };
+  }>(url).catch(() => null);
+  if (!f?.properties?.event) return null;
+  return {
+    id: f.id,
+    event: f.properties.event,
+    headline: f.properties.headline ?? '',
+    severity: f.properties.severity ?? 'Unknown',
+    urgency: f.properties.urgency ?? '',
+    certainty: f.properties.certainty ?? '',
+    expires: f.properties.expires ?? null,
+    ends: f.properties.ends ?? null,
+    onset: f.properties.onset ?? f.properties.effective ?? null,
+    areaDesc: f.properties.areaDesc ?? '',
+    parameters: f.properties.parameters ?? {},
+    description: f.properties.description ?? '',
+    instruction: f.properties.instruction ?? null,
+    senderName: f.properties.senderName ?? 'National Weather Service',
+    geometry: sanitizeAlertGeometry(f.geometry),
+    zoneRefs: f.geometry ? [] : parseZoneRefs(f.properties.affectedZones),
+  };
 }
 
 /** Granite summary for one alert. Worker fetches the alert server-side

@@ -297,6 +297,19 @@ export function alertsFromNswwsGeoJson(raw: unknown, lat: number, lon: number): 
   return alerts;
 }
 
+/** Every current NSWWS warning, for the UK national radar view.
+ *  Throws on a malformed collection so the Worker can fall back. */
+export function allAlertsFromNswwsGeoJson(raw: unknown): WeatherAlert[] {
+  const fc = raw as { type?: string; features?: unknown };
+  if (!fc || !Array.isArray(fc.features)) throw new Error('NSWWS: not a FeatureCollection');
+  const alerts: WeatherAlert[] = [];
+  fc.features.forEach((f, i) => {
+    const alert = mapNswwsFeature(f as NswwsFeature, i);
+    if (alert) alerts.push(alert);
+  });
+  return alerts;
+}
+
 /** Source selection: NSWWS only when a key exists and it answered. */
 export function ukFeedSource(hasKey: boolean, nswwsOk: boolean): 'nswws' | 'rss' {
   return hasKey && nswwsOk ? 'nswws' : 'rss';

@@ -26,13 +26,18 @@ maplibregl.setWorkerUrl(workerUrl);
 // requests so the full loop is cached before playback reaches it.
 maplibregl.setMaxParallelImageRequests(32);
 import {
+  fetchNationalAlerts,
+  fetchNwsAlertById,
   fetchRadarFrames,
   fetchZoneGeometries,
   type AlertGeometry,
+  type NationalAlertsPayload,
   type Place,
   type RadarFrames,
   type WeatherAlert,
 } from '../lib/api';
+import { isUkCoords } from '../lib/uk-alerts';
+import { normalizeSeverity, SEVERITY_ORDER } from '../lib/national-alerts';
 import {
   alertsToFeatureCollection,
   mergeZoneGeometries,
@@ -51,7 +56,21 @@ interface Props {
   alerts?: WeatherAlert[] | null;
   selectedAlertId?: string | null;
   onAlertSelect?: (alertId: string) => void;
+  /** National-view shape click: full alert (fetched by id for NWS,
+   *  already complete for Met Office) for the detail sheet. */
+  onNationalAlertSelect?: (alert: WeatherAlert, source: 'nws' | 'metoffice') => void;
 }
+
+const NATIONAL_BOUNDS: Record<'us' | 'uk', [[number, number], [number, number]]> = {
+  us: [
+    [-124.8, 24.4],
+    [-66.9, 49.4],
+  ],
+  uk: [
+    [-8.7, 49.8],
+    [1.9, 60.9],
+  ],
+};
 
 const DEM_TILES = 'https://tiles.mapterhorn.com/{z}/{x}/{y}.webp';
 const TERRAIN = { source: 'dem', exaggeration: 1.3 };
@@ -99,6 +118,7 @@ export default function Radar({
   alerts,
   selectedAlertId,
   onAlertSelect,
+  onNationalAlertSelect,
 }: Props) {
   const mapRef = useRef<MapRef>(null);
   const [frames, setFrames] = useState<RadarFrames | null>(null);
@@ -116,6 +136,66 @@ export default function Radar({
   // is memoized on the alerts array identity so playback frame ticks
   // never rebuild it (fresh-object churn is what caused radar flashing).
   const [showAlerts, setShowAlerts] = useState(true);
+  // National scope (full Radar view only): every active alert in the
+  // country, lazy-loaded on first switch, refreshed every 5 minutes
+  // while shown. Local camera is saved and restored on switch back.
+  const nationalRegion: 'us' | 'uk' = isUkCoords(place.lat, place.lon) ? 'uk' : 'us';
+  const [scope, setScope] = useState<'local' | 'national'>('local');
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const [national, setNational] = useState<NationalAlertsPayload | null>(null);
+  const [nationalLoading, setNationalLoading] = useState(false);
+  const [nationalError, setNationalError] = useState<string | null>(null);
+  const [severityFilter, setSeverityFilter] = useState<Set<string> | null>(null);
+  const localCamera = useRef<{ center: [number, number]; zoom: number; pitch: number } | null>(
+    null,
+  );
+  useEffect(() => {
+    if (scope !== 'national') return;
+    let cancelled = false;
+    const load = async () => {
+      setNationalLoading(true);
+      try {
+        const data = await fetchNationalAlerts(nationalRegion);
+        if (cancelled) return;
+        setNational(data);
+        setNationalError(null);
+      } catch {
+        if (!cancelled) setNationalError('National alerts unavailable right now.');
+      } finally {
+        if (!cancelled) setNationalLoading(false);
+      }
+    };
+    load();
+    const id = window.setInterval(load, 5 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [scope, nationalRegion]);
+  const switchScope = (next: 'local' | 'national') => {
+    if (next === scope) return;
+    const map = mapRef.current;
+    if (map && next === 'national') {
+      const center = map.getCenter();
+      localCamera.current = {
+        center: [center.lng, center.lat],
+        zoom: map.getZoom(),
+        pitch: map.getPitch(),
+      };
+      map.fitBounds(NATIONAL_BOUNDS[nationalRegion], {
+        padding: 24,
+        pitch: 0,
+        bearing: 0,
+        duration: 900,
+      });
+    } else if (map && localCamera.current) {
+      map.flyTo({ ...localCamera.current, duration: 900 });
+    } else if (map) {
+      map.flyTo({ center: [place.lon, place.lat], zoom: 8, pitch: is3d ? 50 : 0, duration: 900 });
+    }
+    setScope(next);
+  };
   const [hoveringAlert, setHoveringAlert] = useState(false);
   // Area alerts (no warning polygon) resolve their affected-zone
   // boundaries lazily, only because the radar is on screen. Fetches
@@ -154,18 +234,49 @@ export default function Radar({
       ),
     [alerts, zoneShapes],
   );
+  const nationalWithShapes = useMemo(
+    () =>
+      (national?.alerts ?? []).map((a) =>
+        a.geometry
+          ? a
+          : {
+              ...a,
+              zoneGeometry: mergeZoneGeometries(
+                (a.zoneRefs ?? []).map((ref) => national?.zones[ref]),
+              ),
+            },
+      ),
+    [national],
+  );
+  const activeAlerts = useMemo(() => {
+    if (scope !== 'national') return alertsWithShapes;
+    if (!severityFilter) return nationalWithShapes;
+    return nationalWithShapes.filter((a) =>
+      severityFilter.has(normalizeSeverity(a.severity)),
+    );
+  }, [scope, alertsWithShapes, nationalWithShapes, severityFilter]);
   const alertFeatures = useMemo(
-    () => alertsToFeatureCollection(alertsWithShapes),
-    [alertsWithShapes],
+    () => alertsToFeatureCollection(activeAlerts),
+    [activeAlerts],
   );
   const shapedCount = alertFeatures.features.length;
   const zoneShapedCount = alertFeatures.features.filter(
     (f) => f.properties.kind === 'zone',
   ).length;
-  const shapelessCount = (alerts?.length ?? 0) - shapedCount;
+  const totalAlertCount =
+    scope === 'national' ? activeAlerts.length : (alerts?.length ?? 0);
+  const shapelessCount = totalAlertCount - shapedCount;
   const legendSeverities = useMemo(
-    () => shapedSeverities(alertsWithShapes),
-    [alertsWithShapes],
+    () =>
+      scope === 'national'
+        ? SEVERITY_ORDER.filter((sev) =>
+            nationalWithShapes.some(
+              (a) =>
+                (a.geometry || a.zoneGeometry) && normalizeSeverity(a.severity) === sev,
+            ),
+          )
+        : shapedSeverities(alertsWithShapes),
+    [scope, nationalWithShapes, alertsWithShapes],
   );
   const alertsVisible = showAlerts && shapedCount > 0;
 
@@ -189,7 +300,7 @@ export default function Radar({
       return;
     }
     const map = mapRef.current;
-    if (!map) return;
+    if (!map || scopeRef.current === 'national') return;
     map.flyTo({
       center: [place.lon, place.lat],
       zoom: Math.max(map.getZoom(), 8),
@@ -270,10 +381,43 @@ export default function Radar({
 
   return (
     <div>
+      {full && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-[12.5px]">
+          <div className="inline-flex rounded-md border p-0.5" role="group" aria-label="Radar scope">
+            <Button
+              size="sm"
+              variant={scope === 'local' ? 'secondary' : 'ghost'}
+              onClick={() => switchScope('local')}
+              aria-pressed={scope === 'local'}
+            >
+              Local
+            </Button>
+            <Button
+              size="sm"
+              variant={scope === 'national' ? 'secondary' : 'ghost'}
+              onClick={() => switchScope('national')}
+              aria-pressed={scope === 'national'}
+            >
+              {nationalRegion === 'uk' ? 'UK National' : 'US National'}
+            </Button>
+          </div>
+          {scope === 'national' && (
+            <span style={{ color: 'var(--muted-foreground)' }}>
+              {nationalLoading && !national
+                ? 'Loading national alerts...'
+                : nationalError && !national
+                  ? nationalError
+                  : national
+                    ? `${national.count} active alerts nationwide`
+                    : ''}
+            </span>
+          )}
+        </div>
+      )}
       <div
         className={`radar-map ${full ? 'full' : ''}`}
         role="img"
-        aria-label={`3D weather radar map centered on ${place.name}`}
+        aria-label={scope === 'national' ? `${nationalRegion === 'uk' ? 'UK' : 'US'} national weather radar with all active alerts` : `3D weather radar map centered on ${place.name}`}
       >
         <Map
           ref={mapRef}
@@ -295,7 +439,21 @@ export default function Radar({
           cursor={hoveringAlert ? 'pointer' : undefined}
           onClick={(e) => {
             const id = e.features?.[0]?.properties?.id;
-            if (typeof id === 'string' && id) onAlertSelect?.(id);
+            if (typeof id !== 'string' || !id) return;
+            if (scope !== 'national') {
+              onAlertSelect?.(id);
+              return;
+            }
+            const slim = national?.alerts.find((a) => a.id === id);
+            if (!slim) return;
+            if (nationalRegion === 'uk') {
+              onNationalAlertSelect?.(slim, 'metoffice');
+            } else {
+              // National payload is slim; fetch the one full alert.
+              fetchNwsAlertById(id)
+                .then((full) => onNationalAlertSelect?.(full ?? slim, 'nws'))
+                .catch(() => onNationalAlertSelect?.(slim, 'nws'));
+            }
           }}
           onMouseMove={(e) => setHoveringAlert((e.features?.length ?? 0) > 0)}
           onMouseLeave={() => setHoveringAlert(false)}
@@ -492,7 +650,7 @@ export default function Radar({
           <span className="whitespace-nowrap">{frames ? frameLabel : 'Loading...'}</span>
         </div>
       )}
-      {(alerts?.length ?? 0) > 0 && (
+      {totalAlertCount > 0 && (
         <div
           className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12.5px]"
           style={{ color: 'var(--muted-foreground)' }}
@@ -509,19 +667,49 @@ export default function Radar({
                 Alerts {showAlerts ? 'on' : 'off'} · {shapedCount}
               </Button>
               {showAlerts &&
-                legendSeverities.map((severity) => (
-                  <span key={severity} className="inline-flex items-center gap-1.5">
-                    <span
-                      aria-hidden
-                      className="inline-block size-2.5 rounded-[3px] border"
-                      style={{
-                        backgroundColor: `${severityColor(severity)}55`,
-                        borderColor: severityColor(severity),
-                      }}
-                    />
-                    {severity}
-                  </span>
-                ))}
+                legendSeverities.map((severity) => {
+                  const chip = (
+                    <>
+                      <span
+                        aria-hidden
+                        className="inline-block size-2.5 rounded-[3px] border"
+                        style={{
+                          backgroundColor: `${severityColor(severity)}55`,
+                          borderColor: severityColor(severity),
+                        }}
+                      />
+                      {severity}
+                    </>
+                  );
+                  if (scope !== 'national') {
+                    return (
+                      <span key={severity} className="inline-flex items-center gap-1.5">
+                        {chip}
+                      </span>
+                    );
+                  }
+                  const active = !severityFilter || severityFilter.has(severity);
+                  return (
+                    <button
+                      key={severity}
+                      type="button"
+                      aria-pressed={active}
+                      aria-label={`Toggle ${severity} alerts`}
+                      className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5"
+                      style={{ opacity: active ? 1 : 0.4 }}
+                      onClick={() =>
+                        setSeverityFilter((prev) => {
+                          const next = new Set(prev ?? SEVERITY_ORDER);
+                          if (next.has(severity)) next.delete(severity);
+                          else next.add(severity);
+                          return next.size === SEVERITY_ORDER.length ? null : next;
+                        })
+                      }
+                    >
+                      {chip}
+                    </button>
+                  );
+                })}
               {showAlerts && zoneShapedCount > 0 && (
                 <span className="inline-flex items-center gap-1.5">
                   <span

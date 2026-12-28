@@ -141,6 +141,59 @@ describe('worker fetch handler', () => {
     }
   });
 
+  it('alerts-national builds slim payload with deduped simplified zones', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === 'https://api.weather.gov/alerts/active') {
+        return new Response(
+          JSON.stringify({
+            features: [
+              {
+                id: 'https://api.weather.gov/alerts/urn:oid:1',
+                geometry: null,
+                properties: {
+                  event: 'Flood Watch',
+                  severity: 'Severe',
+                  areaDesc: 'Berks, PA',
+                  description: 'long text',
+                  affectedZones: ['https://api.weather.gov/zones/forecast/PAZ106'],
+                },
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/geo+json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          geometry: {
+            type: 'Polygon',
+            coordinates: [[[-75.7, 39.9], [-75.5, 39.9], [-75.5, 40.1], [-75.7, 39.9]]],
+          },
+        }),
+        { headers: { 'content-type': 'application/geo+json' } },
+      );
+    });
+    const bad = await worker.fetch(req('/api/alerts-national?region=xx'), mockEnv(''));
+    expect(bad.status).toBe(400);
+    const res = await worker.fetch(req('/api/alerts-national?region=us'), mockEnv(''));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('max-age=300');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+    const body = (await res.json()) as {
+      count: number;
+      alerts: Array<{ description: string; zoneRefs: string[] }>;
+      zones: Record<string, { type: string }>;
+    };
+    expect(body.count).toBe(1);
+    expect(body.alerts[0].description).toBe('');
+    expect(body.alerts[0].zoneRefs).toEqual(['forecast/PAZ106']);
+    expect(body.zones['forecast/PAZ106']?.type).toBe('Polygon');
+    for (const call of fetchSpy.mock.calls) {
+      expect(String(call[0])).toMatch(/^https:\/\/api\.weather\.gov\//);
+    }
+  });
+
   it('hero summary with invented numbers falls back after retry', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(

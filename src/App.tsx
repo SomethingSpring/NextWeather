@@ -1331,11 +1331,19 @@ function Views(props: ViewProps) {
   );
   // Radar alert polygons open the same detail sheet as the Alerts view.
   const [radarAlertId, setRadarAlertId] = useState<string | null>(null);
+  const [nationalAlert, setNationalAlert] = useState<{
+    alert: WeatherAlert;
+    source: 'nws' | 'metoffice';
+  } | null>(null);
   const radarParsed = useMemo(
     () => (props.alerts ? parseAlerts(props.alerts, f.timezone) : []),
     [props.alerts, f.timezone],
   );
   const radarSelected = radarParsed.find((a) => a.id === radarAlertId) ?? null;
+  const nationalParsed = useMemo(
+    () => (nationalAlert ? parseAlerts([nationalAlert.alert], f.timezone)[0] ?? null : null),
+    [nationalAlert, f.timezone],
+  );
   const radarCard = (full: boolean) => (
     <SectionCard title="Radar · past 2 hours + 1 hour forecast · 3D terrain">
       <Suspense fallback={<Skeleton style={{ height: full ? 420 : 320 }} />}>
@@ -1345,15 +1353,19 @@ function Views(props: ViewProps) {
           timezone={f.timezone}
           full={full}
           alerts={props.alerts}
-          selectedAlertId={radarAlertId}
+          selectedAlertId={nationalAlert?.alert.id ?? radarAlertId}
           onAlertSelect={setRadarAlertId}
+          onNationalAlertSelect={(alert, source) => setNationalAlert({ alert, source })}
         />
       </Suspense>
       <AlertDetailSheet
-        alert={radarSelected}
-        source={props.alertsSource}
+        alert={nationalParsed ?? radarSelected}
+        source={nationalAlert?.source ?? props.alertsSource}
         place={place}
-        onClose={() => setRadarAlertId(null)}
+        onClose={() => {
+          setRadarAlertId(null);
+          setNationalAlert(null);
+        }}
       />
     </SectionCard>
   );

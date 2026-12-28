@@ -94,7 +94,101 @@ export function sanitizeAlertGeometry(raw: unknown): AlertGeometry | null {
       .filter((p): p is number[][][] => p !== null);
     return coordinates.length > 0 ? capPoints({ type: 'MultiPolygon', coordinates }) : null;
   }
+  // Some NWS zones (coastal MD/DE) publish GeometryCollection of
+  // Polygon + MultiPolygon; merge the polygonal members.
+  if (g.type === 'GeometryCollection') {
+    const members = (g as { geometries?: unknown }).geometries;
+    if (!Array.isArray(members)) return null;
+    const polys: number[][][][] = [];
+    for (const member of members) {
+      const clean = sanitizeAlertGeometry(member);
+      if (!clean) continue;
+      if (clean.type === 'Polygon') polys.push(clean.coordinates);
+      else polys.push(...clean.coordinates);
+    }
+    return polys.length > 0
+      ? capPoints({ type: 'MultiPolygon', coordinates: polys })
+      : null;
+  }
   return null;
+}
+
+/** Douglas-Peucker simplification for national-zoom shapes: zone
+ *  boundaries carry far more detail than a CONUS view can show, and
+ *  700+ alerts must stay a light payload. Tolerance is in degrees
+ *  (~0.03 = 3 km); coordinates round to 3dp and a point cap backstops. */
+function simplifyRing(ring: number[][], tolerance: number): number[][] {
+  if (ring.length <= 5) return ring;
+  const open = ring.slice(0, -1);
+  const keep = new Array<boolean>(open.length).fill(false);
+  keep[0] = true;
+  keep[open.length - 1] = true;
+  const stack: Array<[number, number]> = [[0, open.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop()!;
+    if (b - a < 2) continue;
+    const [ax, ay] = open[a];
+    const [bx, by] = open[b];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len = Math.hypot(dx, dy) || 1e-12;
+    let worst = -1;
+    let worstDist = tolerance;
+    for (let i = a + 1; i < b; i++) {
+      const dist = Math.abs(dy * open[i][0] - dx * open[i][1] + bx * ay - by * ax) / len;
+      if (dist > worstDist) {
+        worstDist = dist;
+        worst = i;
+      }
+    }
+    if (worst >= 0) {
+      keep[worst] = true;
+      stack.push([a, worst], [worst, b]);
+    }
+  }
+  const out = open.filter((_, i) => keep[i]);
+  if (out.length < 3) return ring;
+  out.push([...out[0]]);
+  return out;
+}
+
+export function simplifyAlertGeometry(
+  geometry: AlertGeometry,
+  tolerance = 0.03,
+  maxPoints = 160,
+): AlertGeometry {
+  const round3 = (ring: number[][]) => {
+    const pts: number[][] = [];
+    for (const [lon, lat] of ring) {
+      const pt = [Math.round(lon * 1000) / 1000, Math.round(lat * 1000) / 1000];
+      const prev = pts[pts.length - 1];
+      if (!prev || prev[0] !== pt[0] || prev[1] !== pt[1]) pts.push(pt);
+    }
+    if (pts.length >= 3) {
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      if (first[0] !== last[0] || first[1] !== last[1]) pts.push([...first]);
+    }
+    return pts;
+  };
+  const simpPoly = (poly: number[][][]) =>
+    poly.map((ring) => round3(simplifyRing(ring, tolerance))).filter((r) => r.length >= 4);
+  const polys = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+  const simplified = polys.map(simpPoly).filter((p) => p.length > 0);
+  if (simplified.length === 0) return geometry;
+  const result: AlertGeometry =
+    simplified.length === 1
+      ? { type: 'Polygon', coordinates: simplified[0] }
+      : { type: 'MultiPolygon', coordinates: simplified };
+  // Point-cap backstop via the same decimation as sanitize.
+  const total = countPoints(result);
+  if (total <= maxPoints) return result;
+  const ratio = maxPoints / total;
+  const capRing = (ring: number[][]) =>
+    decimateRing(ring, Math.max(4, Math.floor(ring.length * ratio)));
+  return result.type === 'Polygon'
+    ? { type: 'Polygon', coordinates: result.coordinates.map(capRing) }
+    : { type: 'MultiPolygon', coordinates: result.coordinates.map((p) => p.map(capRing)) };
 }
 
 /** NWS zone reference, e.g. "forecast/PAZ106" or "county/PAC029".

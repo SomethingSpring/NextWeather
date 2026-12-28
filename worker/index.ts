@@ -14,6 +14,7 @@ import {
 import { heroSummaryRejectReason, validateHeroSummary } from '../src/lib/hero-summary';
 import {
   alertsFromNswwsGeoJson,
+  allAlertsFromNswwsGeoJson,
   parseMetOfficeRss,
   parseNswwsRelatedLink,
   regionForCoords,
@@ -26,7 +27,8 @@ import {
   alertSummaryRejectReason,
   validateAlertSummary,
 } from '../src/lib/alert-summary';
-import { isZoneRef, sanitizeAlertGeometry, type AlertGeometry } from '../src/lib/alert-geometry';
+import { isZoneRef, sanitizeAlertGeometry, simplifyAlertGeometry, type AlertGeometry } from '../src/lib/alert-geometry';
+import { mapNationalNwsAlerts, type NationalAlertsPayload } from '../src/lib/national-alerts';
 import type { WeatherAlert } from '../src/lib/api';
 
 interface Env {
@@ -434,11 +436,11 @@ const NSWWS_CACHE_KEY = 'https://nextweather.internal/nswws-issued-geojson';
 /** Precise polygon warnings via DataHub NSWWS. Throws on any failure
  *  (missing/rotated key, non-200, parse error) so the caller falls
  *  back to RSS; an empty collection is authoritative, not a failure. */
-async function nswwsAlerts(apiKey: string, lat: number, lon: number) {
+async function nswwsGeoJson(apiKey: string): Promise<unknown> {
   const cache = (caches as unknown as { default: Cache }).default;
   const cacheKey = new Request(NSWWS_CACHE_KEY);
   const hit = await cache.match(cacheKey).catch(() => undefined);
-  if (hit) return alertsFromNswwsGeoJson(await hit.json(), lat, lon);
+  if (hit) return hit.json();
   const headers = { apikey: apiKey, 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' };
   const feedRes = await fetch(NSWWS_FEED, { headers });
   if (!feedRes.ok) throw new Error(`NSWWS feed ${feedRes.status}`);
@@ -451,7 +453,7 @@ async function nswwsAlerts(apiKey: string, lat: number, lon: number) {
   const res = await fetch(snapshot.toString(), { headers });
   if (!res.ok) throw new Error(`NSWWS snapshot ${res.status}`);
   const geojson: unknown = await res.json();
-  const alerts = alertsFromNswwsGeoJson(geojson, lat, lon); // validates shape before caching
+  allAlertsFromNswwsGeoJson(geojson); // validates shape before caching
   await cache
     .put(
       cacheKey,
@@ -460,7 +462,11 @@ async function nswwsAlerts(apiKey: string, lat: number, lon: number) {
       }),
     )
     .catch(() => undefined);
-  return alerts;
+  return geojson;
+}
+
+async function nswwsAlerts(apiKey: string, lat: number, lon: number) {
+  return alertsFromNswwsGeoJson(await nswwsGeoJson(apiKey), lat, lon);
 }
 
 async function fetchUkAlerts(env: Env, lat: number, lon: number) {
@@ -559,6 +565,110 @@ async function handleZones(url: URL): Promise<Response> {
     });
   }
   return json({ zones }, 200, { 'cache-control': 'public, max-age=86400' });
+}
+
+/** National radar overlay: every active alert, slimmed for map zoom.
+ *  US: api.weather.gov/alerts/active (host pinned by constant) with
+ *  zone boundaries resolved server-side through the same edge-cached
+ *  zone proxy logic, simplified hard and deduped into a dictionary.
+ *  UK: all NSWWS warnings, or whole-UK RSS (shapeless) without a key.
+ *  Whole payload edge-cached ~5 minutes; alerts change slowly and a
+ *  cold build fans out to ~1k zone lookups (mostly cache hits). */
+async function buildNationalAlerts(env: Env, region: 'us' | 'uk'): Promise<NationalAlertsPayload> {
+  const generatedAt = new Date().toISOString();
+  if (region === 'uk') {
+    if (env.METOFFICE_API_KEY) {
+      try {
+        const alerts = allAlertsFromNswwsGeoJson(await nswwsGeoJson(env.METOFFICE_API_KEY)).map(
+          (a) => ({
+            ...a,
+            geometry: a.geometry ? simplifyAlertGeometry(a.geometry, 0.01, 300) : null,
+          }),
+        );
+        return { region, generatedAt, count: alerts.length, alerts, zones: {} };
+      } catch {
+        // fall through to RSS
+      }
+    }
+    const feedUrl = 'https://www.metoffice.gov.uk/public/data/PWSCache/WarningsRSS/Region/UK';
+    const res = await fetch(feedUrl, {
+      headers: { 'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)' },
+    });
+    if (!res.ok) throw new Error(`Met Office feed ${res.status}`);
+    const alerts = parseMetOfficeRss(await res.text(), { code: 'UK', name: 'UK' });
+    return { region, generatedAt, count: alerts.length, alerts, zones: {} };
+  }
+  const res = await fetch('https://api.weather.gov/alerts/active', {
+    headers: {
+      accept: 'application/geo+json',
+      'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)',
+    },
+  });
+  if (!res.ok) throw new Error(`NWS active alerts ${res.status}`);
+  const { alerts, zoneRefs } = mapNationalNwsAlerts(await res.json());
+  const zones: Record<string, AlertGeometry> = {};
+  // Bounded concurrency; zone geometries are week-cached at the edge,
+  // so steady-state builds are cache reads, not upstream fan-out.
+  for (let i = 0; i < zoneRefs.length; i += 24) {
+    const batch = zoneRefs.slice(i, i + 24);
+    const results = await Promise.all(
+      batch.map((ref) => fetchZoneGeometry(ref).catch(() => null)),
+    );
+    batch.forEach((ref, j) => {
+      const geometry = results[j];
+      if (geometry) zones[ref] = simplifyAlertGeometry(geometry, 0.03, 120);
+    });
+  }
+  return { region, generatedAt, count: alerts.length, alerts, zones };
+}
+
+async function handleNationalAlerts(env: Env, url: URL): Promise<Response> {
+  const region = url.searchParams.get('region') ?? 'us';
+  if (region !== 'us' && region !== 'uk') {
+    return json({ error: 'region must be us or uk' }, 400);
+  }
+  const cache =
+    typeof caches !== 'undefined'
+      ? (caches as unknown as { default: Cache }).default
+      : undefined;
+  const cacheKey = new Request(`https://nextweather.internal/alerts-national/${region}`);
+  const hit = cache ? await cache.match(cacheKey).catch(() => undefined) : undefined;
+  if (hit) {
+    const body = await hit.text();
+    return new Response(body, {
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'public, max-age=300',
+        ...SECURITY_HEADERS,
+      },
+    });
+  }
+  try {
+    const payload = await buildNationalAlerts(env, region);
+    const body = JSON.stringify(payload);
+    if (cache) {
+      await cache
+        .put(
+          cacheKey,
+          new Response(body, {
+            headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' },
+          }),
+        )
+        .catch(() => undefined);
+    }
+    return new Response(body, {
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'public, max-age=300',
+        ...SECURITY_HEADERS,
+      },
+    });
+  } catch (err) {
+    return json(
+      { error: err instanceof Error ? err.message : 'national alerts failed' },
+      502,
+    );
+  }
 }
 
 async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
@@ -788,7 +898,8 @@ export default {
             ? 20
             : url.pathname === '/api/history' ||
                 url.pathname === '/api/alerts-uk' ||
-                url.pathname === '/api/zones'
+                url.pathname === '/api/zones' ||
+                url.pathname === '/api/alerts-national'
               ? 30
               : 60;
       if (rateLimited(`${ip}|${url.pathname}`, limit)) {
@@ -801,6 +912,7 @@ export default {
         if (url.pathname === '/api/alert-summary') return await handleAlertSummary(env, url);
         if (url.pathname === '/api/pollen') return await handlePollen(env, url);
         if (url.pathname === '/api/zones') return await handleZones(url);
+        if (url.pathname === '/api/alerts-national') return await handleNationalAlerts(env, url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch {
