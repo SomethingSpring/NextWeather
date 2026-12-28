@@ -64,6 +64,9 @@ const SEEDED = [
 const hits = new Map<string, { count: number; reset: number }>();
 function rateLimited(ip: string, limit: number): boolean {
   const now = Date.now();
+  if (hits.size > 5000) {
+    for (const [key, value] of hits) if (value.reset < now) hits.delete(key);
+  }
   const entry = hits.get(ip);
   if (!entry || entry.reset < now) {
     hits.set(ip, { count: 1, reset: now + 60000 });
@@ -73,11 +76,55 @@ function rateLimited(ip: string, limit: number): boolean {
   return entry.count > limit;
 }
 
-function json(body: unknown, status = 200): Response {
+const SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+  'cross-origin-opener-policy': 'same-origin',
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+};
+
+function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      ...SECURITY_HEADERS,
+      ...extraHeaders,
+    },
   });
+}
+
+/** Strict lat/lon parsing: both required, finite, in range. Missing
+ *  params must never coerce to 0,0 and create a Gulf of Guinea row. */
+export function parseCoords(url: URL): { lat: number; lon: number } | null {
+  const latRaw = url.searchParams.get('lat');
+  const lonRaw = url.searchParams.get('lon');
+  if (latRaw == null || lonRaw == null || latRaw.trim() === '' || lonRaw.trim() === '') return null;
+  const lat = Number(latRaw);
+  const lon = Number(lonRaw);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  return { lat, lon };
+}
+
+function badCoords(): Response {
+  return json({ error: 'lat and lon query parameters are required and must be in range' }, 400);
+}
+
+/** Cap and sanitize a caller-supplied display name. Names are display
+ *  metadata only; they must never carry markup, control characters, or
+ *  prompt-length payloads into D1 or the AI prompt. */
+export function sanitizeName(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f<>`\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80)
+    .trim();
+  return cleaned || null;
 }
 
 interface LocationRow {
@@ -201,9 +248,10 @@ async function backfillHistory(
 }
 
 async function handleHistory(env: Env, url: URL): Promise<Response> {
-  const lat = Number(url.searchParams.get('lat'));
-  const lon = Number(url.searchParams.get('lon'));
-  const name = url.searchParams.get('name');
+  const coords = parseCoords(url);
+  if (!coords) return badCoords();
+  const { lat, lon } = coords;
+  const name = sanitizeName(url.searchParams.get('name'));
   const days = Math.min(365, Math.max(7, Number(url.searchParams.get('days') ?? 90) || 90));
   const loc = await resolveLocation(env, lat, lon, name);
   const endMs = Date.now() - ARCHIVE_LAG_DAYS * 86400000;
@@ -250,9 +298,10 @@ async function handleHistory(env: Env, url: URL): Promise<Response> {
 }
 
 async function handleSummary(env: Env, url: URL): Promise<Response> {
-  const lat = Number(url.searchParams.get('lat'));
-  const lon = Number(url.searchParams.get('lon'));
-  const name = url.searchParams.get('name');
+  const coords = parseCoords(url);
+  if (!coords) return badCoords();
+  const { lat, lon } = coords;
+  const name = sanitizeName(url.searchParams.get('name'));
   const loc = await resolveLocation(env, lat, lon, name);
 
   // Facts are fetched server-side; client numbers are never trusted.
@@ -424,8 +473,9 @@ async function fetchUkAlerts(env: Env, lat: number, lon: number) {
 }
 
 async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
-  const lat = Number(url.searchParams.get('lat'));
-  const lon = Number(url.searchParams.get('lon'));
+  const coords = parseCoords(url);
+  if (!coords) return badCoords();
+  const { lat, lon } = coords;
   try {
     return json(await fetchUkAlerts(env, lat, lon));
   } catch (err) {
@@ -437,12 +487,26 @@ async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
  *  Accepts the full api.weather.gov alert URL or a bare urn:oid id. */
 async function fetchNwsAlert(id: string): Promise<WeatherAlert | null> {
   let url: string;
-  if (id.startsWith('https://api.weather.gov/alerts/')) {
-    url = id;
-  } else if (/^urn:oid:[0-9.]+$/.test(id)) {
-    url = `https://api.weather.gov/alerts/${id}`;
+  if (/^urn:oid:[0-9.]+$/.test(id)) {
+    url = `https://api.weather.gov/alerts/${encodeURIComponent(id)}`;
   } else {
-    return null;
+    // Pin scheme + host + path shape; never fetch a caller-chosen URL.
+    let parsed: URL;
+    try {
+      parsed = new URL(id);
+    } catch {
+      return null;
+    }
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.hostname !== 'api.weather.gov' ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      !/^\/alerts\/urn:oid:[0-9.]+$/.test(parsed.pathname)
+    ) {
+      return null;
+    }
+    url = `https://api.weather.gov${parsed.pathname}`;
   }
   const res = await fetch(url, {
     headers: {
@@ -484,6 +548,9 @@ async function sha256Hex(text: string): Promise<string> {
  *  Any failure returns summary:null and the UI keeps parsed sections. */
 async function handleAlertSummary(env: Env, url: URL): Promise<Response> {
   const source = url.searchParams.get('source') ?? 'nws';
+  if (source !== 'nws' && source !== 'metoffice') {
+    return json({ error: 'source must be nws or metoffice' }, 400);
+  }
   const id = url.searchParams.get('id') ?? '';
   if (!id || id.length > 300) return json({ summary: null, fallback: true, reason: 'missing id' });
   let alert: WeatherAlert | null = null;
@@ -491,9 +558,9 @@ async function handleAlertSummary(env: Env, url: URL): Promise<Response> {
   try {
     if (source === 'metoffice') {
       sourceLabel = 'Met Office';
-      const lat = Number(url.searchParams.get('lat'));
-      const lon = Number(url.searchParams.get('lon'));
-      const { alerts } = await fetchUkAlerts(env, lat, lon);
+      const coords = parseCoords(url);
+      if (!coords) return badCoords();
+      const { alerts } = await fetchUkAlerts(env, coords.lat, coords.lon);
       alert = alerts.find((a) => a.id === id) ?? null;
     } else {
       alert = await fetchNwsAlert(id);
@@ -561,11 +628,12 @@ async function handleAlertSummary(env: Env, url: URL): Promise<Response> {
 }
 
 async function handlePollen(env: Env, url: URL): Promise<Response> {
-  const lat = Number(url.searchParams.get('lat'));
-  const lon = Number(url.searchParams.get('lon'));
+  const coords = parseCoords(url);
+  if (!coords) return badCoords();
+  const { lat, lon } = coords;
   const reason = pollenUnavailableReason(Boolean(env.WEATHERCOMPANY_API_KEY), lat, lon);
   if (reason) return json({ available: false, reason, source: 'The Weather Company' });
-  const loc = await resolveLocation(env, lat, lon, url.searchParams.get('name'));
+  const loc = await resolveLocation(env, lat, lon, sanitizeName(url.searchParams.get('name')));
   const today = isoDate(Date.now());
   // D1 cache: one upstream call per grid cell per day. Cache failures
   // (e.g. migration not applied yet) never break the endpoint.
@@ -617,6 +685,9 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
+      if (request.method !== 'GET') {
+        return json({ error: 'method not allowed' }, 405, { allow: 'GET' });
+      }
       const ip = request.headers.get('cf-connecting-ip') ?? 'unknown';
       const limit =
         url.pathname === '/api/alert-summary' ? 10 : url.pathname === '/api/summary' ? 20 : 60;
@@ -631,11 +702,23 @@ export default {
         if (url.pathname === '/api/pollen') return await handlePollen(env, url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
-      } catch (err) {
-        return json({ error: err instanceof Error ? err.message : 'error' }, 500);
+      } catch {
+        return json({ error: 'internal error' }, 500);
       }
     }
-    return env.ASSETS.fetch(request);
+    const assetRes = await env.ASSETS.fetch(request);
+    // SPA fallback serves index.html for unknown paths. That is right
+    // for client routes (/privacy) but wrong for asset-like paths: a
+    // missing icon/script must be a real 404, not 200 text/html.
+    const assetLike = /\.[a-z0-9]{1,10}$/i.test(url.pathname);
+    const isHtml = (assetRes.headers.get('content-type') ?? '').includes('text/html');
+    if (assetLike && isHtml && !url.pathname.endsWith('.html')) {
+      return new Response('Not found', {
+        status: 404,
+        headers: { 'content-type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS },
+      });
+    }
+    return assetRes;
   },
 
   // Daily snapshot: keep seeded Colorado locations' history current.

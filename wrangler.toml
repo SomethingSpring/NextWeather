@@ -10,7 +10,7 @@ account_id = "0ff991102847f9319e6269bf62374211"
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*"]
+run_worker_first = ["/*"]
 
 [[d1_databases]]
 binding = "DB"
