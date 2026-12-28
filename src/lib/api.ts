@@ -1,6 +1,9 @@
 // Client-side data fetching. All sources are free and keyless.
 import { isUkCoords } from './uk-alerts';
 import { AQ_CURRENT_VARS, parseAirQuality, type AirQuality } from './air-quality';
+import { sanitizeAlertGeometry, type AlertGeometry } from './alert-geometry';
+
+export type { AlertGeometry };
 
 export type { AirQuality };
 // Forecast data is requested in imperial units; metric display converts
@@ -91,6 +94,9 @@ export interface WeatherAlert {
   description: string;
   instruction: string | null;
   senderName: string;
+  /** Map shape for the radar overlay; null for zone/area alerts whose
+   *  upstream product carries no polygon (never invented). */
+  geometry?: AlertGeometry | null;
 }
 
 async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
@@ -195,6 +201,7 @@ export async function fetchAlerts(
   const raw = await getJson<{
     features?: Array<{
       id: string;
+      geometry?: unknown;
       properties: Record<string, string | null> & { parameters?: Record<string, string[]> };
     }>;
   }>(url, signal);
@@ -213,6 +220,7 @@ export async function fetchAlerts(
     description: f.properties.description ?? '',
     instruction: f.properties.instruction ?? null,
     senderName: f.properties.senderName ?? 'National Weather Service',
+    geometry: sanitizeAlertGeometry(f.geometry),
   })) };
 }
 

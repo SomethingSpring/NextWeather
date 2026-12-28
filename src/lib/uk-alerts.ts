@@ -3,6 +3,7 @@
 // Fallback: keyless regional RSS feeds, coarse whole-region warnings;
 // coords map to a region with approximate bounding boxes.
 import type { WeatherAlert } from './api';
+import { sanitizeAlertGeometry } from './alert-geometry';
 
 export interface MetOfficeRegion {
   code: string;
@@ -134,6 +135,7 @@ export function parseMetOfficeRss(xml: string, region: MetOfficeRegion): Weather
       description,
       instruction: null,
       senderName: 'Met Office',
+      geometry: null, // regional RSS carries no polygon
     };
   });
 }
@@ -274,6 +276,9 @@ export function mapNswwsFeature(feature: NswwsFeature, index = 0): WeatherAlert 
     description: details || headline,
     instruction: expect.length ? `What to expect:\n${expect.map((e) => `• ${e}`).join('\n')}` : null,
     senderName: 'Met Office (NSWWS)',
+    // Warning polygon for the radar overlay, sanitized + point-capped
+    // so a huge NSWWS outline cannot bloat the response or the cache.
+    geometry: sanitizeAlertGeometry(feature.geometry),
   };
 }
 

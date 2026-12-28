@@ -1329,11 +1329,32 @@ function Views(props: ViewProps) {
       />
     </SectionCard>
   );
+  // Radar alert polygons open the same detail sheet as the Alerts view.
+  const [radarAlertId, setRadarAlertId] = useState<string | null>(null);
+  const radarParsed = useMemo(
+    () => (props.alerts ? parseAlerts(props.alerts, f.timezone) : []),
+    [props.alerts, f.timezone],
+  );
+  const radarSelected = radarParsed.find((a) => a.id === radarAlertId) ?? null;
   const radarCard = (full: boolean) => (
     <SectionCard title="Radar · past 2 hours + 1 hour forecast · 3D terrain">
       <Suspense fallback={<Skeleton style={{ height: full ? 420 : 320 }} />}>
-        <Radar place={place} theme={theme} timezone={f.timezone} full={full} />
+        <Radar
+          place={place}
+          theme={theme}
+          timezone={f.timezone}
+          full={full}
+          alerts={props.alerts}
+          selectedAlertId={radarAlertId}
+          onAlertSelect={setRadarAlertId}
+        />
       </Suspense>
+      <AlertDetailSheet
+        alert={radarSelected}
+        source={props.alertsSource}
+        place={place}
+        onClose={() => setRadarAlertId(null)}
+      />
     </SectionCard>
   );
   const air = <AirQualityCard aqi={props.aqi} />;

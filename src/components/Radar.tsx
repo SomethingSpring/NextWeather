@@ -7,7 +7,7 @@
 // gray raster in dark theme (OpenFreeMap has no dark style). Terrain:
 // Mapterhorn terrarium DEM tiles (free), toggled with MapLibre's
 // TerrainControl via react-map-gl. All keyless.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Map, {
   AttributionControl,
   Layer,
@@ -25,7 +25,12 @@ maplibregl.setWorkerUrl(workerUrl);
 // All radar frames preload as hidden layers; allow more parallel tile
 // requests so the full loop is cached before playback reaches it.
 maplibregl.setMaxParallelImageRequests(32);
-import { fetchRadarFrames, type Place, type RadarFrames } from '../lib/api';
+import { fetchRadarFrames, type Place, type RadarFrames, type WeatherAlert } from '../lib/api';
+import {
+  alertsToFeatureCollection,
+  severityColor,
+  shapedSeverities,
+} from '../lib/alert-geometry';
 import { Button } from '@/components/ui/button';
 
 interface Props {
@@ -33,6 +38,11 @@ interface Props {
   theme: 'dark' | 'light';
   timezone?: string;
   full?: boolean;
+  /** Active alerts for the place; those with a polygon render as a
+   *  severity-colored overlay above the radar, below map labels. */
+  alerts?: WeatherAlert[] | null;
+  selectedAlertId?: string | null;
+  onAlertSelect?: (alertId: string) => void;
 }
 
 const DEM_TILES = 'https://tiles.mapterhorn.com/{z}/{x}/{y}.webp';
@@ -73,7 +83,15 @@ const DARK_STYLE: maplibregl.StyleSpecification = {
   ],
 };
 
-export default function Radar({ place, theme, timezone, full }: Props) {
+export default function Radar({
+  place,
+  theme,
+  timezone,
+  full,
+  alerts,
+  selectedAlertId,
+  onAlertSelect,
+}: Props) {
   const mapRef = useRef<MapRef>(null);
   const [frames, setFrames] = useState<RadarFrames | null>(null);
   const [frameIdx, setFrameIdx] = useState(0);
@@ -86,6 +104,19 @@ export default function Radar({ place, theme, timezone, full }: Props) {
   const [beforeId, setBeforeId] = useState<string | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const framesRef = useRef<RadarFrames | null>(null);
+  // Alert overlay: on by default when shaped alerts exist. The GeoJSON
+  // is memoized on the alerts array identity so playback frame ticks
+  // never rebuild it (fresh-object churn is what caused radar flashing).
+  const [showAlerts, setShowAlerts] = useState(true);
+  const [hoveringAlert, setHoveringAlert] = useState(false);
+  const alertFeatures = useMemo(
+    () => alertsToFeatureCollection(alerts ?? []),
+    [alerts],
+  );
+  const shapedCount = alertFeatures.features.length;
+  const shapelessCount = (alerts?.length ?? 0) - shapedCount;
+  const legendSeverities = useMemo(() => shapedSeverities(alerts ?? []), [alerts]);
+  const alertsVisible = showAlerts && shapedCount > 0;
 
   // Insert overlays below labels: first symbol layer (liberty) or the
   // Esri reference raster (dark style). Recomputed as styles load.
@@ -209,6 +240,14 @@ export default function Radar({ place, theme, timezone, full }: Props) {
           // the prop on style/source load, so it survives theme swaps).
           terrain={is3d ? TERRAIN : (null as unknown as undefined)}
           attributionControl={false}
+          interactiveLayerIds={alertsVisible ? ['alert-fill'] : []}
+          cursor={hoveringAlert ? 'pointer' : undefined}
+          onClick={(e) => {
+            const id = e.features?.[0]?.properties?.id;
+            if (typeof id === 'string' && id) onAlertSelect?.(id);
+          }}
+          onMouseMove={(e) => setHoveringAlert((e.features?.length ?? 0) > 0)}
+          onMouseLeave={() => setHoveringAlert(false)}
           onLoad={(e) => {
             syncBeforeId();
             // react-map-gl has no onTerrain callback; TerrainControl
@@ -293,6 +332,39 @@ export default function Radar({ place, theme, timezone, full }: Props) {
               />
             </Source>
           ))}
+          {alertsVisible && (
+            <Source id="alert-polygons" type="geojson" data={alertFeatures}>
+              <Layer
+                id="alert-fill"
+                type="fill"
+                beforeId={beforeId}
+                paint={{
+                  'fill-color': ['get', 'color'],
+                  'fill-opacity': [
+                    'case',
+                    ['==', ['get', 'id'], selectedAlertId ?? ''],
+                    0.34,
+                    0.18,
+                  ],
+                }}
+              />
+              <Layer
+                id="alert-outline"
+                type="line"
+                beforeId={beforeId}
+                paint={{
+                  'line-color': ['get', 'color'],
+                  'line-width': [
+                    'case',
+                    ['==', ['get', 'id'], selectedAlertId ?? ''],
+                    3,
+                    1.6,
+                  ],
+                  'line-opacity': 0.95,
+                }}
+              />
+            </Source>
+          )}
           <Marker longitude={place.lon} latitude={place.lat}>
             <div className="nw-marker" />
           </Marker>
@@ -330,6 +402,46 @@ export default function Radar({ place, theme, timezone, full }: Props) {
             aria-label="Radar time"
           />
           <span className="whitespace-nowrap">{frames ? frameLabel : 'Loading...'}</span>
+        </div>
+      )}
+      {(alerts?.length ?? 0) > 0 && (
+        <div
+          className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[12.5px]"
+          style={{ color: 'var(--muted-foreground)' }}
+        >
+          {shapedCount > 0 ? (
+            <>
+              <Button
+                size="sm"
+                variant={showAlerts ? 'secondary' : 'outline'}
+                onClick={() => setShowAlerts((v) => !v)}
+                aria-pressed={showAlerts}
+                aria-label={`Toggle alert polygons (${shapedCount} on map)`}
+              >
+                Alerts {showAlerts ? 'on' : 'off'} · {shapedCount}
+              </Button>
+              {showAlerts &&
+                legendSeverities.map((severity) => (
+                  <span key={severity} className="inline-flex items-center gap-1.5">
+                    <span
+                      aria-hidden
+                      className="inline-block size-2.5 rounded-[3px] border"
+                      style={{
+                        backgroundColor: `${severityColor(severity)}55`,
+                        borderColor: severityColor(severity),
+                      }}
+                    />
+                    {severity}
+                  </span>
+                ))}
+              {showAlerts && <span>Tap a shape for details</span>}
+            </>
+          ) : null}
+          {shapelessCount > 0 && (
+            <span>
+              {shapelessCount} area alert{shapelessCount === 1 ? '' : 's'} without map shapes
+            </span>
+          )}
         </div>
       )}
     </div>
