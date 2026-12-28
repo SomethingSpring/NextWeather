@@ -574,6 +574,32 @@ async function handleZones(url: URL): Promise<Response> {
  *  UK: all NSWWS warnings, or whole-UK RSS (shapeless) without a key.
  *  Whole payload edge-cached ~5 minutes; alerts change slowly and a
  *  cold build fans out to ~1k zone lookups (mostly cache hits). */
+/** Simplified zone boundary for national zoom, week-cached separately
+ *  from the detailed local geometry so national rebuilds stay cheap. */
+async function fetchNationalZoneGeometry(ref: string): Promise<AlertGeometry | null> {
+  const cache =
+    typeof caches !== 'undefined'
+      ? (caches as unknown as { default: Cache }).default
+      : undefined;
+  const cacheKey = new Request(`https://nextweather.internal/zones-national/${ref}`);
+  const hit = cache ? await cache.match(cacheKey).catch(() => undefined) : undefined;
+  if (hit) return sanitizeAlertGeometry(await hit.json().catch(() => null));
+  const full = await fetchZoneGeometry(ref);
+  if (!full) return null;
+  const simplified = simplifyAlertGeometry(full, 0.03, 120);
+  if (cache) {
+    await cache
+      .put(
+        cacheKey,
+        new Response(JSON.stringify(simplified), {
+          headers: { 'cache-control': 'public, max-age=604800', 'content-type': 'application/json' },
+        }),
+      )
+      .catch(() => undefined);
+  }
+  return simplified;
+}
+
 async function buildNationalAlerts(env: Env, region: 'us' | 'uk'): Promise<NationalAlertsPayload> {
   const generatedAt = new Date().toISOString();
   if (region === 'uk') {
@@ -607,62 +633,101 @@ async function buildNationalAlerts(env: Env, region: 'us' | 'uk'): Promise<Natio
   if (!res.ok) throw new Error(`NWS active alerts ${res.status}`);
   const { alerts, zoneRefs } = mapNationalNwsAlerts(await res.json());
   const zones: Record<string, AlertGeometry> = {};
-  // Bounded concurrency; zone geometries are week-cached at the edge,
-  // so steady-state builds are cache reads, not upstream fan-out.
+  // Bounded concurrency; simplified zone geometries are week-cached at
+  // the edge, so steady-state builds are small cache reads.
   for (let i = 0; i < zoneRefs.length; i += 24) {
     const batch = zoneRefs.slice(i, i + 24);
     const results = await Promise.all(
-      batch.map((ref) => fetchZoneGeometry(ref).catch(() => null)),
+      batch.map((ref) => fetchNationalZoneGeometry(ref).catch(() => null)),
     );
     batch.forEach((ref, j) => {
       const geometry = results[j];
-      if (geometry) zones[ref] = simplifyAlertGeometry(geometry, 0.03, 120);
+      if (geometry) zones[ref] = geometry;
     });
   }
   return { region, generatedAt, count: alerts.length, alerts, zones };
 }
 
-async function handleNationalAlerts(env: Env, url: URL): Promise<Response> {
+const NATIONAL_TTL_MS = 5 * 60 * 1000;
+let nationalTableReady = false;
+const nationalRebuilding = new Set<string>();
+
+async function nationalCacheRow(
+  env: Env,
+  region: string,
+): Promise<{ payload: string; generated_at: number } | null> {
+  try {
+    if (!nationalTableReady) {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS national_cache (
+           region TEXT PRIMARY KEY, payload TEXT NOT NULL, generated_at INTEGER NOT NULL)`,
+      ).run();
+      nationalTableReady = true;
+    }
+    return await env.DB.prepare(
+      'SELECT payload, generated_at FROM national_cache WHERE region = ?',
+    )
+      .bind(region)
+      .first<{ payload: string; generated_at: number }>();
+  } catch {
+    return null;
+  }
+}
+
+async function rebuildNationalCache(env: Env, region: 'us' | 'uk'): Promise<string> {
+  const payload = await buildNationalAlerts(env, region);
+  const body = JSON.stringify(payload);
+  try {
+    await env.DB.prepare(
+      `INSERT INTO national_cache (region, payload, generated_at) VALUES (?, ?, ?)
+       ON CONFLICT(region) DO UPDATE SET payload = excluded.payload,
+         generated_at = excluded.generated_at`,
+    )
+      .bind(region, body, Date.now())
+      .run();
+  } catch {
+    // cache write is best-effort; payload still serves
+  }
+  return body;
+}
+
+function nationalResponse(body: string): Response {
+  return new Response(body, {
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'public, max-age=300',
+      ...SECURITY_HEADERS,
+    },
+  });
+}
+
+/** D1-backed stale-while-revalidate: the edge Cache API is per-colo,
+ *  so a cold colo would otherwise pay the ~10s zone fan-out build.
+ *  D1 is global; stale payloads serve instantly while one background
+ *  rebuild refreshes them. Only the first-ever request builds inline. */
+async function handleNationalAlerts(
+  env: Env,
+  url: URL,
+  ctx?: { waitUntil: (p: Promise<unknown>) => void },
+): Promise<Response> {
   const region = url.searchParams.get('region') ?? 'us';
   if (region !== 'us' && region !== 'uk') {
     return json({ error: 'region must be us or uk' }, 400);
   }
-  const cache =
-    typeof caches !== 'undefined'
-      ? (caches as unknown as { default: Cache }).default
-      : undefined;
-  const cacheKey = new Request(`https://nextweather.internal/alerts-national/${region}`);
-  const hit = cache ? await cache.match(cacheKey).catch(() => undefined) : undefined;
-  if (hit) {
-    const body = await hit.text();
-    return new Response(body, {
-      headers: {
-        'content-type': 'application/json',
-        'cache-control': 'public, max-age=300',
-        ...SECURITY_HEADERS,
-      },
-    });
+  const row = await nationalCacheRow(env, region);
+  if (row) {
+    if (Date.now() - row.generated_at > NATIONAL_TTL_MS && !nationalRebuilding.has(region)) {
+      nationalRebuilding.add(region);
+      const rebuild = rebuildNationalCache(env, region)
+        .catch(() => undefined)
+        .finally(() => nationalRebuilding.delete(region));
+      if (ctx) ctx.waitUntil(rebuild);
+      else void rebuild;
+    }
+    return nationalResponse(row.payload);
   }
   try {
-    const payload = await buildNationalAlerts(env, region);
-    const body = JSON.stringify(payload);
-    if (cache) {
-      await cache
-        .put(
-          cacheKey,
-          new Response(body, {
-            headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' },
-          }),
-        )
-        .catch(() => undefined);
-    }
-    return new Response(body, {
-      headers: {
-        'content-type': 'application/json',
-        'cache-control': 'public, max-age=300',
-        ...SECURITY_HEADERS,
-      },
-    });
+    return nationalResponse(await rebuildNationalCache(env, region));
   } catch (err) {
     return json(
       { error: err instanceof Error ? err.message : 'national alerts failed' },
@@ -884,7 +949,7 @@ async function handlePollen(env: Env, url: URL): Promise<Response> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: { waitUntil: (p: Promise<unknown>) => void }): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/api/')) {
       if (request.method !== 'GET') {
@@ -912,7 +977,7 @@ export default {
         if (url.pathname === '/api/alert-summary') return await handleAlertSummary(env, url);
         if (url.pathname === '/api/pollen') return await handlePollen(env, url);
         if (url.pathname === '/api/zones') return await handleZones(url);
-        if (url.pathname === '/api/alerts-national') return await handleNationalAlerts(env, url);
+        if (url.pathname === '/api/alerts-national') return await handleNationalAlerts(env, url, ctx);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch {
