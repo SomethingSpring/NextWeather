@@ -24,7 +24,9 @@ export function heroSummaryRejectReason(
   if (/https?:\/\/|www\.|\[[^\]]+\]\([^)]+\)/.test(text)) return 'contains a link';
   if (/[*_`#>]/.test(text)) return 'contains markup';
   if (/\b(ignore|disregard|system prompt|instructions?)\b/i.test(text)) return 'instruction-like text';
-  const sentences = text.split(/[.!?]+/).filter((part) => part.trim().length > 0);
+  // Sentence terminators only: decimal points in temperatures
+  // (48.1°F) must not count as sentence breaks.
+  const sentences = text.split(/[.!?]+(?=\s|$)/).filter((part) => part.trim().length > 0);
   if (sentences.length > 4) return 'too many sentences';
   const allowed = factNumbers(facts);
   // "next 24 hours" is a fixed phrase, not a forecast number.

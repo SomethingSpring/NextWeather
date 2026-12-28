@@ -18,6 +18,12 @@ describe('validateHeroSummary', () => {
     expect(validateHeroSummary(text, facts)).toBe(text);
   });
 
+  it('decimal temperatures do not count as sentence breaks', () => {
+    const text =
+      'Lakewood, CO is currently 20.7°F, feeling like 12.1°F. Over the next 24 hours the high reaches 34°F and the low drops to 18°F. No precipitation is expected.';
+    expect(validateHeroSummary(text, facts)).toBe(text);
+  });
+
   it('allows clock times and dates as framing', () => {
     const text =
       'At 1:05 PM on December 28, 2026 it is 21°F in Lakewood. The next 24 hours reach 34°F with a low near 18°F.';
