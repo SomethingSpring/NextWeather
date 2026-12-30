@@ -28,6 +28,7 @@ maplibregl.setMaxParallelImageRequests(32);
 import {
   fetchNationalAlerts,
   fetchNwsAlertById,
+  prefetchNwsAlert,
   fetchRadarFrames,
   fetchZoneGeometries,
   type AlertGeometry,
@@ -492,7 +493,14 @@ export default function Radar({
           onClick={(e) => {
             const candidates = candidatesAt(e.point);
             if (candidates.length === 1) openAlert(candidates[0]);
-            else if (candidates.length > 1) setPicker(candidates);
+            else if (candidates.length > 1) {
+              setPicker(candidates);
+              // Warm full original text for every candidate so the
+              // detail sheet opens complete, whichever is picked.
+              if (scope === 'national' && nationalRegion === 'us') {
+                candidates.forEach((c) => prefetchNwsAlert(c.id));
+              }
+            }
             else setPicker(null);
           }}
           onMouseMove={(e) => setHoveringAlert(candidatesAt(e.point).length > 0)}
@@ -682,6 +690,8 @@ export default function Radar({
                 aria-selected={a.id === selectedAlertId}
                 className="block w-full cursor-pointer rounded-md px-1.5 py-1.5 text-left hover:bg-muted"
                 onClick={() => openAlert(a)}
+                onMouseEnter={() => prefetchNwsAlert(a.id)}
+                onFocus={() => prefetchNwsAlert(a.id)}
               >
                 <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
                   <span

@@ -194,6 +194,36 @@ describe('worker fetch handler', () => {
     }
   });
 
+  it('/api/alert returns full original text for a hex-hash id', async () => {
+    const id =
+      'https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.b625d7864517cfc2b170cb2a46e5869f831fb7b3.001.1';
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      expect(String(input)).toBe(id);
+      return new Response(
+        JSON.stringify({
+          id,
+          geometry: null,
+          properties: {
+            event: 'Flood Watch',
+            severity: 'Severe',
+            description: '* WHAT...Flooding caused by excessive rainfall.',
+            instruction: 'Monitor later forecasts.',
+            affectedZones: ['https://api.weather.gov/zones/forecast/PAZ106'],
+          },
+        }),
+        { headers: { 'content-type': 'application/geo+json' } },
+      );
+    });
+    const bad = await worker.fetch(req('/api/alert?id=' + encodeURIComponent('https://evil.example/x')), mockEnv(''));
+    expect(bad.status).toBe(400);
+    const res = await worker.fetch(req('/api/alert?id=' + encodeURIComponent(id)), mockEnv(''));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { alert: { description: string; instruction: string } };
+    expect(body.alert.description).toContain('WHAT');
+    expect(body.alert.instruction).toContain('Monitor');
+    expect(fetchSpy).toHaveBeenCalled();
+  });
+
   it('hero summary with invented numbers falls back after retry', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(

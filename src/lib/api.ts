@@ -1,5 +1,6 @@
 // Client-side data fetching. All sources are free and keyless.
 import { isUkCoords } from './uk-alerts';
+import { nwsAlertUrl, parseNwsAlertFeature } from './nws-alert';
 import type { NationalAlertsPayload } from './national-alerts';
 
 export type { NationalAlertsPayload };
@@ -303,55 +304,52 @@ export async function fetchNationalAlerts(
   };
 }
 
-/** Full text of one NWS alert by id, for National-view shape clicks
- *  (the national payload is slim). Host is pinned; ids are urn:oid. */
-export async function fetchNwsAlertById(id: string): Promise<WeatherAlert | null> {
-  let url: string;
-  if (/^urn:oid:[0-9.]+$/.test(id)) {
-    url = `https://api.weather.gov/alerts/${encodeURIComponent(id)}`;
-  } else {
-    let parsed: URL;
-    try {
-      parsed = new URL(id);
-    } catch {
+/** Full original text of one NWS alert by id, for National-view
+ *  shape clicks (the national payload is slim). Primary route is the
+ *  Worker /api/alert proxy (proper User-Agent, edge-cached); direct
+ *  api.weather.gov is the fallback. One retry with backoff across
+ *  routes, session-cached and deduped so picker prefetch and the
+ *  click share one request. Null only after every route fails. */
+const fullAlertCache = new Map<string, Promise<WeatherAlert | null>>();
+export function fetchNwsAlertById(id: string): Promise<WeatherAlert | null> {
+  const direct = nwsAlertUrl(id);
+  if (!direct) return Promise.resolve(null);
+  let pending = fullAlertCache.get(direct);
+  if (!pending) {
+    pending = (async () => {
+      const routes = [
+        () =>
+          getJson<{ alert?: WeatherAlert }>(
+            `/api/alert?id=${encodeURIComponent(id)}`,
+          ).then((raw) => raw.alert ?? null),
+        () => getJson<unknown>(direct).then((raw) => parseNwsAlertFeature(raw, id)),
+      ];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        for (const route of routes) {
+          try {
+            const alert = await route();
+            if (alert?.event) return alert;
+          } catch {
+            // try next route / retry
+          }
+        }
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
+      }
       return null;
-    }
-    if (
-      parsed.protocol !== 'https:' ||
-      parsed.hostname !== 'api.weather.gov' ||
-      !/^\/alerts\/urn:oid:[0-9.]+$/.test(parsed.pathname)
-    ) {
-      return null;
-    }
-    url = `https://api.weather.gov${parsed.pathname}`;
+    })();
+    fullAlertCache.set(direct, pending);
+    // Failures stay retryable on the next click.
+    pending.then((alert) => {
+      if (!alert) fullAlertCache.delete(direct);
+    });
   }
-  const f = await getJson<{
-    id: string;
-    geometry?: unknown;
-    properties: Record<string, string | null> & {
-      parameters?: Record<string, string[]>;
-      affectedZones?: string[];
-    };
-  }>(url).catch(() => null);
-  if (!f?.properties?.event) return null;
-  return {
-    id: f.id,
-    event: f.properties.event,
-    headline: f.properties.headline ?? '',
-    severity: f.properties.severity ?? 'Unknown',
-    urgency: f.properties.urgency ?? '',
-    certainty: f.properties.certainty ?? '',
-    expires: f.properties.expires ?? null,
-    ends: f.properties.ends ?? null,
-    onset: f.properties.onset ?? f.properties.effective ?? null,
-    areaDesc: f.properties.areaDesc ?? '',
-    parameters: f.properties.parameters ?? {},
-    description: f.properties.description ?? '',
-    instruction: f.properties.instruction ?? null,
-    senderName: f.properties.senderName ?? 'National Weather Service',
-    geometry: sanitizeAlertGeometry(f.geometry),
-    zoneRefs: f.geometry ? [] : parseZoneRefs(f.properties.affectedZones),
-  };
+  return pending;
+}
+
+/** Warm the full-text cache (picker open / hover) so the detail
+ *  sheet opens with original text already in hand. */
+export function prefetchNwsAlert(id: string): void {
+  void fetchNwsAlertById(id).catch(() => undefined);
 }
 
 /** Granite summary for one alert. Worker fetches the alert server-side

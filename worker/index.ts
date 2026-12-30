@@ -29,6 +29,7 @@ import {
 } from '../src/lib/alert-summary';
 import { isZoneRef, sanitizeAlertGeometry, simplifyAlertGeometry, type AlertGeometry } from '../src/lib/alert-geometry';
 import { mapNationalNwsAlerts, type NationalAlertsPayload } from '../src/lib/national-alerts';
+import { nwsAlertUrl, parseNwsAlertFeature } from '../src/lib/nws-alert';
 import type { WeatherAlert } from '../src/lib/api';
 
 interface Env {
@@ -748,59 +749,49 @@ async function handleUkAlerts(env: Env, url: URL): Promise<Response> {
 }
 
 /** Fetch one NWS alert server-side by id; client text is never trusted.
- *  Accepts the full api.weather.gov alert URL or a bare urn:oid id. */
+ *  Accepts the full api.weather.gov alert URL or a bare urn:oid id
+ *  (hex-hash segment included; see src/lib/nws-alert.ts). Retries once
+ *  on network/5xx so a transient NWS blip does not blank the viewer. */
 async function fetchNwsAlert(id: string): Promise<WeatherAlert | null> {
-  let url: string;
-  if (/^urn:oid:[0-9.]+$/.test(id)) {
-    url = `https://api.weather.gov/alerts/${encodeURIComponent(id)}`;
-  } else {
-    // Pin scheme + host + path shape; never fetch a caller-chosen URL.
-    let parsed: URL;
+  const url = nwsAlertUrl(id);
+  if (!url) return null;
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      parsed = new URL(id);
+      const res = await fetch(url, {
+        headers: {
+          'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)',
+          accept: 'application/geo+json',
+        },
+      });
+      if (res.ok) return parseNwsAlertFeature(await res.json(), id);
+      if (res.status < 500) return null; // expired/unknown alert: final
     } catch {
-      return null;
+      // retry below
     }
-    if (
-      parsed.protocol !== 'https:' ||
-      parsed.hostname !== 'api.weather.gov' ||
-      parsed.username !== '' ||
-      parsed.password !== '' ||
-      !/^\/alerts\/urn:oid:[0-9.]+$/.test(parsed.pathname)
-    ) {
-      return null;
-    }
-    url = `https://api.weather.gov${parsed.pathname}`;
+    if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
   }
-  const res = await fetch(url, {
-    headers: {
-      'user-agent': 'NextWeather/1.0 (nextweather.lakewoodlodge.workers.dev)',
-      accept: 'application/geo+json',
-    },
-  });
-  if (!res.ok) return null;
-  const raw = (await res.json()) as {
-    id?: string;
-    properties?: Record<string, string | null> & { parameters?: Record<string, string[]> };
-  };
-  const p = raw.properties;
-  if (!p?.event) return null;
-  return {
-    id: raw.id ?? id,
-    event: p.event,
-    headline: p.headline ?? '',
-    severity: p.severity ?? 'Unknown',
-    urgency: p.urgency ?? '',
-    certainty: p.certainty ?? '',
-    expires: p.expires ?? null,
-    ends: p.ends ?? null,
-    onset: p.onset ?? p.effective ?? null,
-    areaDesc: p.areaDesc ?? '',
-    parameters: p.parameters ?? {},
-    description: p.description ?? '',
-    instruction: p.instruction ?? null,
-    senderName: p.senderName ?? 'National Weather Service',
-  };
+  return null;
+}
+
+/** Full original text of one alert for the National-view detail sheet.
+ *  Edge-cached 5 min per alert id; alerts are immutable per id (an
+ *  update is a new id), so caching cannot serve stale wording. */
+async function handleAlert(url: URL): Promise<Response> {
+  const id = url.searchParams.get('id') ?? '';
+  const upstream = nwsAlertUrl(id);
+  if (!upstream) return json({ error: 'invalid alert id' }, 400);
+  const cache =
+    typeof caches !== 'undefined'
+      ? (caches as unknown as { default: Cache }).default
+      : undefined;
+  const cacheKey = new Request(`https://nextweather.internal/alert/${encodeURIComponent(upstream)}`);
+  const hit = cache ? await cache.match(cacheKey).catch(() => undefined) : undefined;
+  if (hit) return hit;
+  const alert = await fetchNwsAlert(id);
+  if (!alert) return json({ error: 'alert not found' }, 404);
+  const res = json({ alert }, 200, { 'cache-control': 'public, max-age=300' });
+  if (cache) await cache.put(cacheKey, res.clone()).catch(() => undefined);
+  return res;
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -964,7 +955,8 @@ export default {
             : url.pathname === '/api/history' ||
                 url.pathname === '/api/alerts-uk' ||
                 url.pathname === '/api/zones' ||
-                url.pathname === '/api/alerts-national'
+                url.pathname === '/api/alerts-national' ||
+                url.pathname === '/api/alert'
               ? 30
               : 60;
       if (rateLimited(`${ip}|${url.pathname}`, limit)) {
@@ -978,6 +970,7 @@ export default {
         if (url.pathname === '/api/pollen') return await handlePollen(env, url);
         if (url.pathname === '/api/zones') return await handleZones(url);
         if (url.pathname === '/api/alerts-national') return await handleNationalAlerts(env, url, ctx);
+        if (url.pathname === '/api/alert') return await handleAlert(url);
         if (url.pathname === '/api/health') return json({ ok: true });
         return json({ error: 'not found' }, 404);
       } catch {
