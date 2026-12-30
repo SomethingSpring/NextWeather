@@ -45,6 +45,7 @@ import {
   shapedSeverities,
 } from '../lib/alert-geometry';
 import { Button } from '@/components/ui/button';
+import { ALERT_LAYER_IDS, resolveAlertCandidates } from '../lib/alert-click';
 
 interface Props {
   place: Place;
@@ -55,10 +56,16 @@ interface Props {
    *  severity-colored overlay above the radar, below map labels. */
   alerts?: WeatherAlert[] | null;
   selectedAlertId?: string | null;
-  onAlertSelect?: (alertId: string) => void;
-  /** National-view shape click: full alert (fetched by id for NWS,
-   *  already complete for Met Office) for the detail sheet. */
-  onNationalAlertSelect?: (alert: WeatherAlert, source: 'nws' | 'metoffice') => void;
+  onAlertSelect?: (alert: WeatherAlert) => void;
+  /** National-view shape click. Called immediately with the slim
+   *  alert (state 'loading') so the sheet opens at once, again with
+   *  the full alert ('ready'), or slim + 'error' if the fetch fails:
+   *  a shape click is never a silent no-op. */
+  onNationalAlertSelect?: (
+    alert: WeatherAlert,
+    source: 'nws' | 'metoffice',
+    state?: 'loading' | 'ready' | 'error',
+  ) => void;
 }
 
 const NATIONAL_BOUNDS: Record<'us' | 'uk', [[number, number], [number, number]]> = {
@@ -197,6 +204,9 @@ export default function Radar({
     setScope(next);
   };
   const [hoveringAlert, setHoveringAlert] = useState(false);
+  // Overlapping shapes at one click point: picker list instead of
+  // guessing (or worse, doing nothing).
+  const [picker, setPicker] = useState<WeatherAlert[] | null>(null);
   // Area alerts (no warning polygon) resolve their affected-zone
   // boundaries lazily, only because the radar is on screen. Fetches
   // are deduped/session-cached in fetchZoneGeometries; failures leave
@@ -379,6 +389,48 @@ export default function Radar({
           : frameClock
       : frameClock;
 
+  const openAlert = (alert: WeatherAlert) => {
+    setPicker(null);
+    if (scope !== 'national') {
+      onAlertSelect?.(alert);
+      return;
+    }
+    if (nationalRegion === 'uk') {
+      onNationalAlertSelect?.(alert, 'metoffice', 'ready');
+      return;
+    }
+    // Open immediately with slim data; full text fills in.
+    onNationalAlertSelect?.(alert, 'nws', 'loading');
+    fetchNwsAlertById(alert.id)
+      .then((fullAlert) =>
+        fullAlert
+          ? onNationalAlertSelect?.(fullAlert, 'nws', 'ready')
+          : onNationalAlertSelect?.(alert, 'nws', 'error'),
+      )
+      .catch(() => onNationalAlertSelect?.(alert, 'nws', 'error'));
+  };
+  // Query with a small pixel tolerance: a single-pixel query misses
+  // thin zone shapes and is offset under 3D terrain, which made zone
+  // clicks silently do nothing. All alert layers, fills + outlines.
+  const candidatesAt = (point: { x: number; y: number }): WeatherAlert[] => {
+    const map = mapRef.current?.getMap();
+    if (!map || !alertsVisible) return [];
+    const layers = ALERT_LAYER_IDS.filter((id) => map.getLayer(id));
+    if (layers.length === 0) return [];
+    const tol = 6;
+    const features = map.queryRenderedFeatures(
+      [
+        [point.x - tol, point.y - tol],
+        [point.x + tol, point.y + tol],
+      ],
+      { layers },
+    );
+    return resolveAlertCandidates(
+      features,
+      new globalThis.Map(activeAlerts.map((a) => [a.id, a] as const)),
+    );
+  };
+
   return (
     <div>
       {full && (
@@ -435,27 +487,15 @@ export default function Radar({
           // the prop on style/source load, so it survives theme swaps).
           terrain={is3d ? TERRAIN : (null as unknown as undefined)}
           attributionControl={false}
-          interactiveLayerIds={alertsVisible ? ['alert-fill', 'zone-fill'] : []}
+          interactiveLayerIds={alertsVisible ? ALERT_LAYER_IDS : []}
           cursor={hoveringAlert ? 'pointer' : undefined}
           onClick={(e) => {
-            const id = e.features?.[0]?.properties?.id;
-            if (typeof id !== 'string' || !id) return;
-            if (scope !== 'national') {
-              onAlertSelect?.(id);
-              return;
-            }
-            const slim = national?.alerts.find((a) => a.id === id);
-            if (!slim) return;
-            if (nationalRegion === 'uk') {
-              onNationalAlertSelect?.(slim, 'metoffice');
-            } else {
-              // National payload is slim; fetch the one full alert.
-              fetchNwsAlertById(id)
-                .then((full) => onNationalAlertSelect?.(full ?? slim, 'nws'))
-                .catch(() => onNationalAlertSelect?.(slim, 'nws'));
-            }
+            const candidates = candidatesAt(e.point);
+            if (candidates.length === 1) openAlert(candidates[0]);
+            else if (candidates.length > 1) setPicker(candidates);
+            else setPicker(null);
           }}
-          onMouseMove={(e) => setHoveringAlert((e.features?.length ?? 0) > 0)}
+          onMouseMove={(e) => setHoveringAlert(candidatesAt(e.point).length > 0)}
           onMouseLeave={() => setHoveringAlert(false)}
           onLoad={(e) => {
             syncBeforeId();
@@ -615,6 +655,55 @@ export default function Radar({
             <div className="nw-marker" />
           </Marker>
         </Map>
+        {picker && picker.length > 1 && (
+          <div
+            role="listbox"
+            aria-label="Alerts at this point"
+            className="absolute left-2 top-2 z-10 max-h-[70%] w-64 max-w-[calc(100%-1rem)] overflow-y-auto rounded-lg border border-border bg-popover p-1.5 shadow-lg"
+          >
+            <div className="flex items-center justify-between px-1.5 py-1">
+              <span className="text-[12px] font-medium">
+                {picker.length} alerts here
+              </span>
+              <button
+                type="button"
+                aria-label="Close alert picker"
+                className="cursor-pointer px-1 text-muted-foreground"
+                onClick={() => setPicker(null)}
+              >
+                ×
+              </button>
+            </div>
+            {picker.map((a) => (
+              <button
+                key={a.id}
+                type="button"
+                role="option"
+                aria-selected={a.id === selectedAlertId}
+                className="block w-full cursor-pointer rounded-md px-1.5 py-1.5 text-left hover:bg-muted"
+                onClick={() => openAlert(a)}
+              >
+                <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
+                  <span
+                    aria-hidden
+                    className="inline-block size-2.5 shrink-0 rounded-[3px] border"
+                    style={{
+                      backgroundColor: `${severityColor(a.severity)}55`,
+                      borderColor: severityColor(a.severity),
+                    }}
+                  />
+                  {a.event}
+                  <span className="text-muted-foreground">{a.severity}</span>
+                </span>
+                {a.areaDesc && (
+                  <span className="mt-0.5 line-clamp-1 block pl-4 text-[11.5px] text-muted-foreground">
+                    {a.areaDesc}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
       {error ? (
         <p className="mt-3 text-[13px]" style={{ color: 'var(--muted-foreground)' }}>

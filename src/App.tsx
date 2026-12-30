@@ -867,11 +867,14 @@ function AlertDetailSheet({
   source = 'nws',
   place,
   onClose,
+  fullTextState,
 }: {
   alert: ParsedAlert | null;
   source?: AlertsSource;
   place: Place;
   onClose: () => void;
+  /** National shape click: slim alert shown while full text loads. */
+  fullTextState?: 'loading' | 'ready' | 'error';
 }) {
   const [showRaw, setShowRaw] = useState(false);
   // Keyed by alert id so a previous alert's summary can never render
@@ -923,6 +926,19 @@ function AlertDetailSheet({
               <SheetDescription>{alert.summaryLine}</SheetDescription>
             </SheetHeader>
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-6 text-[13.5px]">
+              {fullTextState === 'loading' && (
+                <div aria-label="Loading full alert text" aria-busy="true" className="space-y-2">
+                  <Skeleton className="bg-foreground/15" style={{ height: 14, width: '92%' }} />
+                  <Skeleton className="bg-foreground/15" style={{ height: 14, width: '78%' }} />
+                  <Skeleton className="bg-foreground/15" style={{ height: 14, width: '55%' }} />
+                </div>
+              )}
+              {fullTextState === 'error' && (
+                <p role="status" className="rounded-lg border border-border bg-muted/40 p-3 text-[12.5px]">
+                  Full alert text could not be loaded. Showing the summary
+                  information available; check weather.gov for official wording.
+                </p>
+              )}
               {(aiLoading || aiSummary) && (
                 <div className="rounded-lg border border-border bg-muted/40 p-3" style={{ minHeight: 76 }}>
                   {aiLoading && !aiSummary ? (
@@ -1331,15 +1347,19 @@ function Views(props: ViewProps) {
   );
   // Radar alert polygons open the same detail sheet as the Alerts view.
   const [radarAlertId, setRadarAlertId] = useState<string | null>(null);
+  const [radarAlertObj, setRadarAlertObj] = useState<WeatherAlert | null>(null);
   const [nationalAlert, setNationalAlert] = useState<{
     alert: WeatherAlert;
     source: 'nws' | 'metoffice';
+    state?: 'loading' | 'ready' | 'error';
   } | null>(null);
   const radarParsed = useMemo(
     () => (props.alerts ? parseAlerts(props.alerts, f.timezone) : []),
     [props.alerts, f.timezone],
   );
-  const radarSelected = radarParsed.find((a) => a.id === radarAlertId) ?? null;
+  const radarSelected =
+    radarParsed.find((a) => a.id === radarAlertId) ??
+    (radarAlertObj ? parseAlerts([radarAlertObj], f.timezone)[0] ?? null : null);
   const nationalParsed = useMemo(
     () => (nationalAlert ? parseAlerts([nationalAlert.alert], f.timezone)[0] ?? null : null),
     [nationalAlert, f.timezone],
@@ -1354,16 +1374,32 @@ function Views(props: ViewProps) {
           full={full}
           alerts={props.alerts}
           selectedAlertId={nationalAlert?.alert.id ?? radarAlertId}
-          onAlertSelect={setRadarAlertId}
-          onNationalAlertSelect={(alert, source) => setNationalAlert({ alert, source })}
+          onAlertSelect={(alert) => {
+            setNationalAlert(null);
+            setRadarAlertId(alert.id);
+            setRadarAlertObj(alert);
+          }}
+          onNationalAlertSelect={(alert, source, state) => {
+            setRadarAlertId(null);
+            setRadarAlertObj(null);
+            // Ignore a late full-text result if the sheet was closed
+            // or another alert was opened meanwhile.
+            setNationalAlert((prev) =>
+              state !== 'loading' && prev?.alert.id !== alert.id
+                ? prev
+                : { alert, source, state },
+            );
+          }}
         />
       </Suspense>
       <AlertDetailSheet
         alert={nationalParsed ?? radarSelected}
         source={nationalAlert?.source ?? props.alertsSource}
         place={place}
+        fullTextState={nationalAlert?.state}
         onClose={() => {
           setRadarAlertId(null);
+          setRadarAlertObj(null);
           setNationalAlert(null);
         }}
       />
